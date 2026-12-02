@@ -143,8 +143,10 @@ def check_generated(root: Path, manifest: dict) -> None:
     actual = set()
     if any(p.exists() or p.is_symlink() for p in (root / COPILOT_CATALOG, root / COPILOT_INVENTORY, root / "plugins" / COPILOT_PLUGIN)):
         expected |= check_copilot_generated(root)
-        actual.add(COPILOT_CATALOG)
-    for folder in (root / ".claude-plugin", root / "plugins"):
+        catalog_directory = ((root / COPILOT_CATALOG).parent,)
+    else:
+        catalog_directory = ()
+    for folder in (root / ".claude-plugin", root / "plugins", *catalog_directory):
         require(folder.is_dir() and not folder.is_symlink(), f"generated directory missing or symlink: {folder.name}")
         for path in folder.rglob("*"):
             require(not path.is_symlink(), f"generated symlink: {path.relative_to(root)}")

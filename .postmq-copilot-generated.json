@@ -24,7 +24,7 @@
       "executable": false
     },
     "plugins/postmq-copilot/hooks/postmq-copilot.py": {
-      "sha256": "0a34c940190d0ed643e8d16d158c7b988458c4aadf86c010c18e3b9f61f556d3",
+      "sha256": "38f0abdd78cd3544fb64af7f3047526aba0c4bdfa741b4f6ca8b4481d7da5ff2",
       "executable": false
     },
     "plugins/postmq-copilot/hooks/postmq-session-start.sh": {

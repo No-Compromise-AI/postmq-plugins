@@ -254,6 +254,12 @@ class GeneratedOwnershipTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inventory mismatch: unowned=.*unowned.txt"):
             check.check_generated(self.root, self.manifest)
 
+    def test_unowned_copilot_catalog_file_fails(self):
+        path = (self.root / check.COPILOT_CATALOG).with_name("extra.json")
+        path.write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, r"inventory mismatch: unowned=.*\.github/plugin/extra\.json"):
+            check.check_generated(self.root, self.manifest)
+
     def test_symlink_fails_even_if_target_has_same_bytes(self):
         path = self.root / ".claude-plugin/marketplace.json"
         target = self.root / "copy.json"

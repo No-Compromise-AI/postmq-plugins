@@ -26,9 +26,13 @@ def load(filename, name):
     return module
 
 
-def git(cwd, *args, stderr=subprocess.DEVNULL):
-    return subprocess.check_output(["git", "-C", str(cwd), *args], encoding="utf-8", errors="strict",
-                                   stderr=stderr, timeout=4).strip()
+def git(cwd, *args, diagnostic=False):
+    options = {"stderr": subprocess.DEVNULL, "errors": "strict"}
+    if diagnostic:
+        options.update(stderr=subprocess.PIPE, errors="replace",
+                       env={**os.environ, "LC_ALL": "C", "LANGUAGE": "C"})
+    return subprocess.check_output(["git", "-C", str(cwd), *args], encoding="utf-8", timeout=4,
+                                   **options).strip()
 
 
 def git_bash():
@@ -73,14 +77,18 @@ def transcript_for(hook, sdk_id):
 def plugin_workspace(cwd):
     # A user-level plugin can see other trusted repositories. Only an explicit local opt-in may use the inbox.
     try:
-        if git(cwd, "config", "--local", "--type=bool", "--get", "postmq.copilotPlugin",
-               stderr=subprocess.PIPE) != "true":
-            return None
+        root = git(cwd, "rev-parse", "--show-toplevel", diagnostic=True)
     except subprocess.CalledProcessError as error:
-        if error.returncode == 1 or "--local can only be used inside a git repository" in (error.stderr or ""):
+        if error.returncode == 128 and (error.stderr or "").startswith("fatal: not a git repository"):
             return None
         raise
-    return Path(git(cwd, "rev-parse", "--show-toplevel")).resolve(strict=True)
+    try:
+        opted_in = git(cwd, "config", "--local", "--type=bool", "--get", "postmq.copilotPlugin", diagnostic=True)
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 1:
+            return None
+        raise
+    return Path(root).resolve(strict=True) if opted_in == "true" else None
 
 
 def start(report, workspace, pointer, sdk_id):
@@ -150,7 +158,8 @@ def main():
     except (OSError, subprocess.SubprocessError):
         if mode == "start":
             print(json.dumps({"additionalContext": "PostMQ could not read the local Git configuration. "
-                              "Check that Git works in this workspace, then start a new Copilot chat."}))
+                              "Check that Git works in this workspace and that postmq.copilotPlugin is true, "
+                              "then start a new Copilot chat."}))
         return
     if workspace is None:
         return
