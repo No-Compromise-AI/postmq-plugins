@@ -71,7 +71,9 @@ public static class PostMqCopilotAgentHost
             var clientId = "postmq-" + Guid.NewGuid();
             var initialized = await Request(socket, 1, "initialize", new
             {
-                channel = root, protocolVersions = new[] { "1.2.0" }, clientId,
+                channel = root,
+                protocolVersions = new[] { "1.2.0" },
+                clientId,
             }, cancellation);
             if (initialized.GetProperty("protocolVersion").GetString() != "1.2.0")
                 continue;
@@ -108,13 +110,17 @@ public static class PostMqCopilotAgentHost
             var queued = Guid.NewGuid().ToString();
             await Send(socket, new
             {
-                jsonrpc = "2.0", method = "dispatchAction",
+                jsonrpc = "2.0",
+                method = "dispatchAction",
                 @params = new
                 {
-                    channel = chat, clientSeq = 1,
+                    channel = chat,
+                    clientSeq = 1,
                     action = new
                     {
-                        type = "chat/pendingMessageSet", kind = "queued", id = queued,
+                        type = "chat/pendingMessageSet",
+                        kind = "queued",
+                        id = queued,
                         message = WakeMessage(chatState, notice),
                     },
                 },

@@ -12,7 +12,7 @@
       "executable": false
     },
     "plugins/postmq-copilot/hooks/copilot-agent-host.cs": {
-      "sha256": "53ec696cc98baedc07150404a5dc9cd96c40a4adab94813a23448584b8153de5",
+      "sha256": "5243b664f00ce2a40b285a480c55c14f915d4be14198a18cdf2593d37928c20d",
       "executable": false
     },
     "plugins/postmq-copilot/hooks/copilot-agent-host.ps1": {
