@@ -371,7 +371,7 @@ class HostileGitFixtureTests(unittest.TestCase):
                         self.assertEqual(artifact.read_text(), "synthetic ignored local data")
                         artifact.unlink()
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertIn("Ran 9 tests", result.stderr)
+                    self.assertIn("Ran 10 tests", result.stderr)
                     self.assertIn("\nOK\n", result.stderr)
 
 
