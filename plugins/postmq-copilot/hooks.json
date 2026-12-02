@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "type": "command",
+        "powershell": "py -3 \"${PLUGIN_ROOT}/hooks/postmq-copilot.py\" start --plugin",
+        "cwd": ".",
+        "timeoutSec": 22
+      },
+      {
+        "type": "command",
+        "powershell": "py -3 \"${PLUGIN_ROOT}/hooks/postmq-copilot.py\" wake-start --plugin",
+        "cwd": ".",
+        "timeoutSec": 8
+      }
+    ],
+    "sessionEnd": [
+      {
+        "type": "command",
+        "powershell": "py -3 \"${PLUGIN_ROOT}/hooks/postmq-copilot.py\" end --plugin",
+        "cwd": ".",
+        "timeoutSec": 16
+      },
+      {
+        "type": "command",
+        "powershell": "py -3 \"${PLUGIN_ROOT}/hooks/postmq-copilot.py\" usage --plugin",
+        "cwd": ".",
+        "timeoutSec": 16
+      },
+      {
+        "type": "command",
+        "powershell": "py -3 \"${PLUGIN_ROOT}/hooks/postmq-copilot.py\" wake-end --plugin",
+        "cwd": ".",
+        "timeoutSec": 8
+      }
+    ],
+    "agentStop": [
+      {
+        "type": "command",
+        "powershell": "py -3 \"${PLUGIN_ROOT}/hooks/postmq-copilot.py\" usage --plugin",
+        "cwd": ".",
+        "timeoutSec": 16
+      }
+    ]
+  }
+}

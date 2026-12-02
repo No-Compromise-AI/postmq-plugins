@@ -1,0 +1,10 @@
+{
+  "name": "postmq-copilot",
+  "version": "1.16.4",
+  "description": "PostMQ Wake, build sessions and usage reporting for Windows VS Code Copilot",
+  "author": {
+    "name": "No Compromise AI, LLC",
+    "url": "https://postmq.com"
+  },
+  "homepage": "https://postmq.com/docs/kit#windows-vs-code-with-github-copilot"
+}

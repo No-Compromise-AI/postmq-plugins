@@ -160,6 +160,10 @@ class GeneratedOwnershipTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         for name in ("plugins", ".claude-plugin"):
             shutil.copytree(check.ROOT / name, self.root / name)
+        for name in (check.COPILOT_CATALOG, check.COPILOT_INVENTORY):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(check.ROOT / name, path)
         self.manifest = {
             "schema_version": 1,
             "generator": "postmq/claude-plugin",
@@ -167,7 +171,7 @@ class GeneratedOwnershipTests(unittest.TestCase):
             "files": {},
         }
         for path in self.root.rglob("*"):
-            if path.is_file():
+            if path.is_file() and check.generated_path(path.relative_to(self.root).as_posix()):
                 self.record(path)
         for name in check.PLUGINS:
             plugin = check.load_json(self.root / f"plugins/{name}/.claude-plugin/plugin.json")
@@ -197,6 +201,22 @@ class GeneratedOwnershipTests(unittest.TestCase):
         path = self.root / ".claude-plugin/marketplace.json"
         path.write_text(path.read_text() + "\n")
         with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            check.check_generated(self.root, self.manifest)
+
+    def test_copilot_packages_cannot_drift_or_claim_maintained_files(self):
+        artifacts = check.check_copilot_generated(self.root)
+        self.assertIn(check.COPILOT_CATALOG, artifacts)
+        path = self.root / "plugins/postmq-copilot/hooks.json"
+        original = path.read_bytes()
+        path.write_bytes(original + b"\n")
+        with self.assertRaisesRegex(ValueError, "generated digest mismatch: plugins/postmq-copilot/hooks.json"):
+            check.check_generated(self.root, self.manifest)
+        path.write_bytes(original)
+        file = self.root / check.COPILOT_INVENTORY
+        inventory = check.load_json(file)
+        inventory["files"][".github/workflows/public-checks.yml"] = {"sha256": "a" * 64, "executable": False}
+        file.write_text(json.dumps(inventory), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "outside allowed namespace: .github/workflows/public-checks.yml"):
             check.check_generated(self.root, self.manifest)
 
     def test_unsafe_portable_names_are_rejected_before_filesystem_access(self):
@@ -232,6 +252,12 @@ class GeneratedOwnershipTests(unittest.TestCase):
     def test_unowned_file_fails(self):
         (self.root / "plugins/postmq-session/unowned.txt").write_text("synthetic")
         with self.assertRaisesRegex(ValueError, "inventory mismatch: unowned=.*unowned.txt"):
+            check.check_generated(self.root, self.manifest)
+
+    def test_unowned_copilot_catalog_file_fails(self):
+        path = (self.root / check.COPILOT_CATALOG).with_name("extra.json")
+        path.write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, r"inventory mismatch: unowned=.*\.github/plugin/extra\.json"):
             check.check_generated(self.root, self.manifest)
 
     def test_symlink_fails_even_if_target_has_same_bytes(self):
@@ -345,7 +371,7 @@ class HostileGitFixtureTests(unittest.TestCase):
                         self.assertEqual(artifact.read_text(), "synthetic ignored local data")
                         artifact.unlink()
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertIn("Ran 9 tests", result.stderr)
+                    self.assertIn("Ran 10 tests", result.stderr)
                     self.assertIn("\nOK\n", result.stderr)
 
 
@@ -395,6 +421,13 @@ class PluginReleaseVersionTests(IsolatedGitTestCase):
         self.refresh_manifest()
         self.commit("Changed skill with the same version")
         with self.assertRaisesRegex(ValueError, "postmq-session.*strictly higher"):
+            check.check_plugin_versions(self.root)
+
+    def test_changed_copilot_hook_requires_a_higher_version(self):
+        path = self.root / "plugins/postmq-copilot/hooks.json"
+        path.write_bytes(path.read_bytes() + b"\n")
+        self.commit("Changed Copilot hook bytes with the same version")
+        with self.assertRaisesRegex(ValueError, "changed Copilot files require a higher version"):
             check.check_plugin_versions(self.root)
 
     def test_required_cli_rejects_changed_skill_with_a_self_consistent_manifest(self):

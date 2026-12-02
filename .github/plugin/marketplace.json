@@ -1,0 +1,14 @@
+{
+  "name": "postmq",
+  "owner": {
+    "name": "No Compromise AI, LLC"
+  },
+  "plugins": [
+    {
+      "name": "postmq-copilot",
+      "version": "1.16.4",
+      "description": "PostMQ Wake, build sessions and usage reporting for Windows VS Code Copilot",
+      "source": "./plugins/postmq-copilot"
+    }
+  ]
+}

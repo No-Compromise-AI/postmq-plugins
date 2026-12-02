@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "generator": "postmq/copilot-plugin",
+  "plugin_version": "1.16.4",
+  "files": {
+    ".github/plugin/marketplace.json": {
+      "sha256": "a7e2ec1dfed309d7d4e0e6e861fa48562690589f2f050a0bb4fea79edd5e041f",
+      "executable": false
+    },
+    "plugins/postmq-copilot/hooks.json": {
+      "sha256": "4581dd14022bc68f2829a1ee703ebec341a2f31f18ca8c8d8ab6c1f096330ab2",
+      "executable": false
+    },
+    "plugins/postmq-copilot/hooks/copilot-agent-host.cs": {
+      "sha256": "5243b664f00ce2a40b285a480c55c14f915d4be14198a18cdf2593d37928c20d",
+      "executable": false
+    },
+    "plugins/postmq-copilot/hooks/copilot-agent-host.ps1": {
+      "sha256": "b279a7f9dad93f08b2f08c86d1bd520a232931e5886a7838f87b62ecb4ad42fe",
+      "executable": false
+    },
+    "plugins/postmq-copilot/hooks/postmq-copilot-wake.py": {
+      "sha256": "cf490c0ae579252e3448ac92c96f9011902f604da28afb0f4137fca9cd431fa7",
+      "executable": false
+    },
+    "plugins/postmq-copilot/hooks/postmq-copilot.py": {
+      "sha256": "38f0abdd78cd3544fb64af7f3047526aba0c4bdfa741b4f6ca8b4481d7da5ff2",
+      "executable": false
+    },
+    "plugins/postmq-copilot/hooks/postmq-session-start.sh": {
+      "sha256": "1e828bc2038592698ce3a8efe12ee75c961b94166dc29057fc46e0afef551648",
+      "executable": false
+    },
+    "plugins/postmq-copilot/hooks/postmq-usage-reporter.py": {
+      "sha256": "41efd181026acd78bdb212fc330e4b8a7a24bc3e9760cc6f28f9a9c6c2f73f8c",
+      "executable": false
+    },
+    "plugins/postmq-copilot/hooks/postmq-wake.py": {
+      "sha256": "bc613f61d95d40dc64589b10cd1483e9f5252751026856560fcef639f309b9e1",
+      "executable": false
+    },
+    "plugins/postmq-copilot/plugin.json": {
+      "sha256": "2fa7f416cd9fa7893f364fb1437756d4bb64a25c1f789e48aaf3b3e885c9ac94",
+      "executable": false
+    },
+    "plugins/postmq-copilot/postmq-kit.json": {
+      "sha256": "ed512bfdf95b573c64ae1eb2eff1a85fc552e717e7fd51b3ef59b43ab19380e1",
+      "executable": false
+    },
+    "plugins/postmq-copilot/skills/end-session/SKILL.md": {
+      "sha256": "bf8f0b2a89be7b74509bbbbcb5866ba210483c22a2be66a947b83053ab127297",
+      "executable": false
+    },
+    "plugins/postmq-copilot/skills/start-session/SKILL.md": {
+      "sha256": "6db8e23f17c95bd44db04c08240531ea6ae0a8fba4a53b5c97ea636532969cac",
+      "executable": false
+    },
+    "plugins/postmq-copilot/skills/wake/SKILL.md": {
+      "sha256": "13d05db7209ef174a189bfe3973ed65ecdbb78eb9309fa580e35fca6e800a333",
+      "executable": false
+    }
+  }
+}
