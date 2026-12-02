@@ -14,6 +14,9 @@ from urllib.parse import unquote, urlsplit
 
 
 PLUGINS = {"postmq-session", "postmq-wake", "postmq-claim"}
+COPILOT_PLUGIN = "postmq-copilot"
+COPILOT_CATALOG = ".github/plugin/marketplace.json"
+COPILOT_INVENTORY = ".postmq-copilot-generated.json"
 ROOT = Path(__file__).resolve().parents[1]
 LICENSE_SHA256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
 CHECK_COMMANDS = [
@@ -67,7 +70,7 @@ def check_workflow(workflow: dict) -> None:
     require("${{" not in json.dumps(workflow), "workflow expressions are not permitted")
 
 
-def generated_path(name: str) -> bool:
+def generated_path(name: str, *, copilot: bool = False) -> bool:
     if not isinstance(name, str) or not name:
         return False
     path = PurePosixPath(name)
@@ -80,9 +83,52 @@ def generated_path(name: str) -> bool:
         or any(part in {".", "..", ".git"} for part in path.parts)
     ):
         return False
+    if copilot:
+        return name == COPILOT_CATALOG or len(path.parts) >= 3 and path.parts[:2] == ("plugins", COPILOT_PLUGIN)
     return name in {".claude-plugin/marketplace.json", ".claude-plugin/README.md"} or (
         len(path.parts) >= 3 and path.parts[0] == "plugins" and path.parts[1] in PLUGINS
     )
+
+
+def check_owned_files(root: Path, files: dict, *, copilot: bool = False) -> None:
+    for name, metadata in files.items():
+        require(generated_path(name, copilot=copilot), f"publisher ownership outside allowed namespace: {name}")
+        path = root / name
+        require(not any(p.is_symlink() for p in [path, *path.parents] if p.is_relative_to(root)), f"generated symlink: {name}")
+        require(path.is_file(), f"missing generated file: {name}")
+        require(set(metadata) == {"sha256", "executable"}, f"generated metadata keys: {name}")
+        require(isinstance(metadata["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", metadata["sha256"]) is not None, f"generated digest shape: {name}")
+        require(type(metadata["executable"]) is bool, f"generated executable flag: {name}")
+        require(hashlib.sha256(path.read_bytes()).hexdigest() == metadata["sha256"], f"generated digest mismatch: {name}")
+        require(bool(path.stat().st_mode & 0o111) == metadata["executable"], f"generated executable mode mismatch: {name}")
+
+
+def check_copilot_generated(root: Path) -> set[str]:
+    manifest_path = root / COPILOT_INVENTORY
+    require(manifest_path.is_file() and not manifest_path.is_symlink(), "missing or linked Copilot ownership inventory")
+    manifest = load_json(manifest_path)
+    require(set(manifest) == {"schema_version", "generator", "plugin_version", "files"}, "Copilot inventory keys")
+    require(type(manifest["schema_version"]) is int and manifest["schema_version"] == 1, "Copilot inventory schema version")
+    require(manifest["generator"] == "postmq/copilot-plugin", "Copilot canonical generator")
+    version = manifest["plugin_version"]
+    canonical_version(version, COPILOT_PLUGIN)
+    files = manifest["files"]
+    require(isinstance(files, dict) and COPILOT_CATALOG in files, "Copilot marketplace must be owned")
+    base = f"plugins/{COPILOT_PLUGIN}"
+    require({f"{base}/{name}" for name in ("plugin.json", "hooks.json", "postmq-kit.json")} <= set(files),
+            "Copilot package metadata must be owned")
+    check_owned_files(root, files, copilot=True)
+    catalog = load_json(root / COPILOT_CATALOG)
+    require(catalog["name"] == "postmq" and len(catalog["plugins"]) == 1, "Copilot marketplace identity")
+    entry = catalog["plugins"][0]
+    require(entry["name"] == COPILOT_PLUGIN and entry["source"] == f"./{base}", "Copilot installation source")
+    plugin = load_json(root / base / "plugin.json")
+    kit = load_json(root / base / "postmq-kit.json")
+    require(plugin["name"] == kit["plugin"] == COPILOT_PLUGIN, "Copilot plugin identity")
+    require(entry["version"] == plugin["version"] == kit["kit_version"] == version, "Copilot version drift")
+    require(kit["marketplace"] == "postmq" and kit["client"] == "copilot", "Copilot kit identity")
+    require(not {"origin_hash", "install_id"} & set(kit), "Copilot metadata contains runtime state")
+    return set(files)
 
 
 def check_generated(root: Path, manifest: dict) -> None:
@@ -92,24 +138,19 @@ def check_generated(root: Path, manifest: dict) -> None:
     require(set(manifest["plugin_versions"]) == PLUGINS, "plugin version inventory")
     files = manifest["files"]
     require(isinstance(files, dict) and ".claude-plugin/marketplace.json" in files, "marketplace must be owned")
-    for name, metadata in files.items():
-        require(generated_path(name), f"publisher ownership outside allowed namespace: {name}")
-        path = root / name
-        require(not any(p.is_symlink() for p in [path, *path.parents] if p.is_relative_to(root)), f"generated symlink: {name}")
-        require(path.is_file(), f"missing generated file: {name}")
-        require(set(metadata) == {"sha256", "executable"}, f"generated metadata keys: {name}")
-        require(isinstance(metadata["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", metadata["sha256"]) is not None, f"generated digest shape: {name}")
-        require(type(metadata["executable"]) is bool, f"generated executable flag: {name}")
-        require(hashlib.sha256(path.read_bytes()).hexdigest() == metadata["sha256"], f"generated digest mismatch: {name}")
-        require(bool(path.stat().st_mode & 0o111) == metadata["executable"], f"generated executable mode mismatch: {name}")
+    check_owned_files(root, files)
+    expected = set(files)
     actual = set()
+    if any(p.exists() or p.is_symlink() for p in (root / COPILOT_CATALOG, root / COPILOT_INVENTORY, root / "plugins" / COPILOT_PLUGIN)):
+        expected |= check_copilot_generated(root)
+        actual.add(COPILOT_CATALOG)
     for folder in (root / ".claude-plugin", root / "plugins"):
         require(folder.is_dir() and not folder.is_symlink(), f"generated directory missing or symlink: {folder.name}")
         for path in folder.rglob("*"):
             require(not path.is_symlink(), f"generated symlink: {path.relative_to(root)}")
             if path.is_file():
                 actual.add(path.relative_to(root).as_posix())
-    require(actual == set(files), f"generated inventory mismatch: unowned={sorted(actual - set(files))}; missing={sorted(set(files) - actual)}")
+    require(actual == expected, f"generated inventory mismatch: unowned={sorted(actual - expected)}; missing={sorted(expected - actual)}")
     marketplace = load_json(root / ".claude-plugin/marketplace.json")
     require(marketplace["name"] == "postmq", "marketplace identity changed")
     entries = marketplace["plugins"]
@@ -137,7 +178,7 @@ def canonical_version(value: object, context: str) -> tuple[int, int, int]:
     return tuple(int(part) for part in value.split("."))
 
 
-def plugin_tree(root: Path, revision: str, name: str) -> dict[bytes, tuple[bytes, bytes]]:
+def plugin_tree(root: Path, revision: str, name: str, *, allow_missing: bool = False) -> dict[bytes, tuple[bytes, bytes]]:
     entries = git_object(root, "ls-tree", "-r", "-z", "--full-tree", revision, "--", f"plugins/{name}/")
     result = {}
     for entry in entries.split(b"\0"):
@@ -147,7 +188,7 @@ def plugin_tree(root: Path, revision: str, name: str) -> dict[bytes, tuple[bytes
         mode, kind, object_id = metadata.split(b" ")
         require(kind == b"blob" and mode in {b"100644", b"100755"}, f"non-regular plugin Git object: {name}")
         result[path] = (mode, object_id)
-    require(bool(result), f"missing plugin Git tree: {name}")
+    require(allow_missing or bool(result), f"missing plugin Git tree: {name}")
     return result
 
 
@@ -165,6 +206,17 @@ def check_plugin_versions(root: Path) -> None:
             versions.append(canonical_version(data.get("version"), f"{name}@{revision}"))
         if before_tree != after_tree:
             require(versions[1] > versions[0], f"{name} requires a strictly higher canonical major.minor.patch version when plugin bytes or executable modes change")
+    before = plugin_tree(root, base, COPILOT_PLUGIN, allow_missing=True)
+    after = plugin_tree(root, head, COPILOT_PLUGIN, allow_missing=True)
+    if not before and not after:
+        return
+    require(bool(after), "an existing Copilot release cannot be removed")
+    manifest = f"plugins/{COPILOT_PLUGIN}/plugin.json"
+    current = json.loads(git_object(root, "show", f"{head}:{manifest}"), object_pairs_hook=unique_object)
+    version = canonical_version(current.get("version"), COPILOT_PLUGIN)
+    if before and before != after:
+        prior = json.loads(git_object(root, "show", f"{base}:{manifest}"), object_pairs_hook=unique_object)
+        require(version > canonical_version(prior.get("version"), COPILOT_PLUGIN), "changed Copilot files require a higher version")
 
 
 def markdown_text(text: str) -> str:

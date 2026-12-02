@@ -18,6 +18,14 @@ The manifest records the current owned file inventory and versions: the marketpl
 policy, specs, schemas, SDK/resource guidance, examples, conformance, checks or `.github`. Removing obsolete generated files
 requires evidence of prior ownership and unchanged content; never sweep directories or discard edits.
 
+Windows VS Code Copilot uses a separate inventory at `.postmq-copilot-generated.json`. It owns only
+`.github/plugin/marketplace.json` and the complete `plugins/postmq-copilot/` tree. It lists the version
+and SHA-256 and executable flag of every generated file. The Claude publisher's inventory and paths
+stay as they are. Copilot publication validates the metadata against the catalog and rejects changed
+or extra bytes. Version checks compare committed files and modes to the first parent. An update to
+an existing package uses a higher version. Review the generated inventory against the independently
+reviewed canonical kit and actual VS Code qualification before each public release.
+
 ## Release procedure
 
 1. Fix generated behavior in the canonical kit and verify the integration there. Export only explicitly

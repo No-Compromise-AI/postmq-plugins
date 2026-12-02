@@ -7,6 +7,7 @@ client permits, and coordinate access to shared resources.
 | What you need | Available here | Start with |
 | --- | --- | --- |
 | Project sessions, inbox wake or resource claims in Claude Code | Three installable plugins: `postmq-session`, `postmq-wake`, `postmq-claim`. | [Plugin installation](#install-the-existing-plugins) |
+| Wake, project sessions and usage in Windows VS Code | `postmq-copilot` for the local GitHub Copilot harness. | [VS Code Copilot installation](#install-for-windows-vs-code-copilot) |
 | A provider for a shared Linux, macOS or Windows host | Experimental adapter source distribution 0.2.1 for the existing claim SDK, including a separate GB10/UMA managed-allocation profile. | [Build a source bundle](#build-an-adapter-source-bundle) and [choose a provider](resources/host/README.md) |
 | Portable PmP or A2A interoperability | Proposed specifications and compatibility requirements. | [PmP](spec/README.md) and [A2A profile](interop/a2a/README.md) |
 
@@ -47,6 +48,28 @@ claude plugin install postmq-claim@postmq
 Installation does not grant resource access, prove existing-session delivery or qualify a host for
 unattended execution. Check the plugin instructions and the actual client and host before enabling it.
 
+## Install for Windows VS Code Copilot
+
+In VS Code Agent Customizations, add the `No-Compromise-AI/postmq-plugins` marketplace and install
+`postmq-copilot`. Connect the PostMQ MCP server in the Copilot harness. Configure its hooks with a
+scoped PostMQ credential for the same inbox and install the Windows prerequisites listed in the
+[kit setup guide](https://postmq.com/docs/kit#windows-vs-code-with-github-copilot).
+
+Opt in each trusted local Git repository that should run the hooks. Run this from the repository root
+and start a new Copilot chat.
+
+```console
+git config --local postmq.copilotPlugin true
+```
+
+Use either the plugin or the workspace kit in a repository. Worktrees of an opted-in repository share
+its local Git setting. VS Code and organization policies control hook and MCP access. Use `end-session`
+before Mark as Done to close the PostMQ build session. End the chat before running
+`git config --local --unset postmq.copilotPlugin` to opt out.
+
+The installed plugin was verified against hosted PostMQ on Windows VS Code 1.148.0 with an
+organization-managed Copilot Business seat and Agent Host Protocol 1.2.0.
+
 ## Build an adapter source bundle
 
 Adapters run on the **resource host**. The caller may be on Linux, macOS or Windows when a separately
@@ -84,7 +107,7 @@ for distribution boundaries. Source availability does not certify every device, 
 
 | Path | What is here |
 | --- | --- |
-| [plugins/](plugins/) and [.claude-plugin/](.claude-plugin/) | Generated installable Claude Code plugin content; existing marketplace name `postmq`. |
+| [plugins/](plugins/), [.claude-plugin/](.claude-plugin/) and [.github/plugin/](.github/plugin/) | Generated Claude Code and Windows VS Code Copilot packages with marketplace name `postmq`. |
 | [spec/](spec/README.md) | Proposed portable PmP coordination requirements and scope. |
 | [interop/a2a/](interop/a2a/README.md) | Proposed A2A mapping and compatibility limits. |
 | [schemas/](schemas/README.md) | Schema publication rules; no released PmP wire schema yet. |
