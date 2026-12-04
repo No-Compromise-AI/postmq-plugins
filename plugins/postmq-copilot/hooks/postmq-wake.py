@@ -112,7 +112,7 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = None
 
-VERSION = "1.7.1"
+VERSION = "1.7.3"
 DEFAULT_API_URL = "https://api.postmq.com"
 EVENTS_PATH = "/v1/messages/events"
 # The server sends a keep-alive every 20 s; a read that hears nothing for this long means the connection is dead.
@@ -534,7 +534,7 @@ def pump(told_cursor=None, stop=None, client=None):
     return events, done
 
 
-def coalesced_wakes(correlation=None, coalesce=2.0, stop=None, client=None):
+def coalesced_wakes(correlation=None, coalesce=2.0, stop=None, client=None, *, told_cursor=None):
     """
     Yields ("wake", body, cursor) once per burst of wakes, and ("advisory", body, None) for each advisory event.
     Wakes that arrive while a burst is being collected are folded in (the newest matching state wins), and a burst
@@ -542,7 +542,7 @@ def coalesced_wakes(correlation=None, coalesce=2.0, stop=None, client=None):
     never coalesced and never filtered by correlation — it belongs to no conversation; one that arrives mid-burst is
     yielded just BEFORE the burst's wake, so a pointer it leaves can ride that wake.
     """
-    events, done = pump(stop=stop, client=client)
+    events, done = pump(told_cursor=told_cursor, stop=stop, client=client)
     ended = False
     try:
         while not ended and (stop is None or not stop()):

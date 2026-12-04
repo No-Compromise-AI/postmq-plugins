@@ -1,14 +1,10 @@
 {
   "schema_version": 1,
   "generator": "postmq/copilot-plugin",
-  "plugin_version": "1.16.4",
+  "plugin_version": "1.16.6",
   "files": {
     ".github/plugin/marketplace.json": {
-      "sha256": "a7e2ec1dfed309d7d4e0e6e861fa48562690589f2f050a0bb4fea79edd5e041f",
-      "executable": false
-    },
-    "plugins/postmq-copilot/hooks.json": {
-      "sha256": "4581dd14022bc68f2829a1ee703ebec341a2f31f18ca8c8d8ab6c1f096330ab2",
+      "sha256": "628395255377703e06ea14d3a89b82be1636b42603cadf31991ae435d9e110a4",
       "executable": false
     },
     "plugins/postmq-copilot/hooks/copilot-agent-host.cs": {
@@ -17,6 +13,22 @@
     },
     "plugins/postmq-copilot/hooks/copilot-agent-host.ps1": {
       "sha256": "b279a7f9dad93f08b2f08c86d1bd520a232931e5886a7838f87b62ecb4ad42fe",
+      "executable": false
+    },
+    "plugins/postmq-copilot/hooks/copilot-cloud-usage/PostMQ.CopilotCloudUsage.csproj": {
+      "sha256": "b7fbec7ad4b5119eb79bf3403241362828a6d06f8177fe8749f4bd502d1cafdb",
+      "executable": false
+    },
+    "plugins/postmq-copilot/hooks/copilot-cloud-usage/Program.cs": {
+      "sha256": "73cc57da871b719df781243a7df333eabb38dc425799b808a2742b79e66bd5a5",
+      "executable": false
+    },
+    "plugins/postmq-copilot/hooks/postmq-copilot-cloud-lifecycle.py": {
+      "sha256": "920d0cbbf57f5a696bc213fd36ddf38ea7d720312b8e3b6736eb8a3b4234e790",
+      "executable": false
+    },
+    "plugins/postmq-copilot/hooks/postmq-copilot-cloud-wake.py": {
+      "sha256": "d86758aede6cfc3b41d1df50f657476d98f770752d37d5f6c7ab0a51ce9d161d",
       "executable": false
     },
     "plugins/postmq-copilot/hooks/postmq-copilot-wake.py": {
@@ -36,15 +48,19 @@
       "executable": false
     },
     "plugins/postmq-copilot/hooks/postmq-wake.py": {
-      "sha256": "bc613f61d95d40dc64589b10cd1483e9f5252751026856560fcef639f309b9e1",
+      "sha256": "0080e67ffb94e3960a73dad554b08c19698710b471c04265980dc556598742c9",
+      "executable": false
+    },
+    "plugins/postmq-copilot/hooks.json": {
+      "sha256": "4581dd14022bc68f2829a1ee703ebec341a2f31f18ca8c8d8ab6c1f096330ab2",
       "executable": false
     },
     "plugins/postmq-copilot/plugin.json": {
-      "sha256": "2fa7f416cd9fa7893f364fb1437756d4bb64a25c1f789e48aaf3b3e885c9ac94",
+      "sha256": "e9ff6c4172a8d4004513469f92f492ef71fde9daa29b51d6cf2189212add132e",
       "executable": false
     },
     "plugins/postmq-copilot/postmq-kit.json": {
-      "sha256": "ed512bfdf95b573c64ae1eb2eff1a85fc552e717e7fd51b3ef59b43ab19380e1",
+      "sha256": "1855842209122a99496923da736a1a3a7d3c01b2d040db7961f03c510ed5d069",
       "executable": false
     },
     "plugins/postmq-copilot/skills/end-session/SKILL.md": {
@@ -56,7 +72,7 @@
       "executable": false
     },
     "plugins/postmq-copilot/skills/wake/SKILL.md": {
-      "sha256": "13d05db7209ef174a189bfe3973ed65ecdbb78eb9309fa580e35fca6e800a333",
+      "sha256": "b4bbd242d1fe97feae9f03e544f8b5efbccdadb24c28fe109a6f631f0c5045ad",
       "executable": false
     }
   }

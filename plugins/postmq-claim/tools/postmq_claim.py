@@ -84,8 +84,8 @@ shares $POSTMQ_HOST_STATE/resources/<resource_id>/: a lock file (the GATE) and a
     1. take the gate (60 s bound)
     2. re-read the claim under the gate: granted, our fence, at least 30 s before its deadline
     3. check the journal: our epoch retired, or a newer one recorded → this epoch is dead
-    4. append `intent <claim_id> <fence> <pid>`; ask the provider's preflight (a refusal is reported and retires
-       the epoch)
+    4. append intent and a preflight-start record before asking the provider; persist its clean result or complete
+       refusal evidence before reporting (a refusal retires the epoch; an unfinished result remains unknown)
     5. report_admission(admitted) — the claim's heartbeat clock starts; from here only a release ends it
     6. the provider creates the job's container with a trampoline blocked on a pipe; append
        `launched <claim_id> <fence> <journal_ref>`; renew the claim — §7.5's re-read before launch, which must leave
@@ -166,8 +166,10 @@ EXIT STATUS
     5  granted but not launched (the launch sequence stopped before exec)
     6  the claim was lost while the job ran (the job was stopped and released late)
     7  the job was stopped to yield the resource, as its declared yield policy allows, and released (kit 1.4)
-    130/143  interrupted (SIGINT/SIGTERM) — cancelled while queued, or the job stopped and released;
-             on Windows 130/149 (Ctrl-C/Ctrl-Break)
+    130/143  interrupted (SIGINT/SIGTERM); on Windows 130/149 (Ctrl-C/Ctrl-Break).
+             Cleanup attempts to cancel a known queued claim, or stop the job and release it. An unrecovered
+             coordinator reply is explicitly unknown, including admission or release: check resource/claim status
+             and reconcile this host's journal before reuse. An interrupted exit alone is not a release receipt.
 
 Standard library only, Python 3.8+.
     POSIX (Linux, macOS): the gate is flock(2) and the job's container is a POSIX session.
@@ -217,7 +219,7 @@ if WINDOWS:  # pragma: no cover - exercised natively on Windows (tools/tests/pos
     import winreg
     from ctypes import wintypes
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 DEFAULT_API_URL = "https://api.postmq.com"
 PROVIDER = "generic"
 ADVISORY = {"ownership": "advisory", "descendant_supervision": "advisory", "memory_accounting": "advisory",
@@ -270,6 +272,7 @@ EXIT_YIELDED = 7
 
 ULID = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
 LIVE_STATES = ("queued", "granted", "admitted")
+ENDED_STATES = ("released", "expired", "cancelled", "revoked", "refused", "timed_out", "withdrawn")
 
 # Rev 12's claim request members (design §17.2, §17.5, §17.6, §18.3; Appendix A as amended by §17.8). Each is sent only
 # when the caller names it, so a kit 1.3 invocation sends a kit 1.3 body: A.2 refuses any request field it does not list.
@@ -689,25 +692,34 @@ class Api:
                 raw = response.read()
                 status = response.status
         except urllib.error.HTTPError as error:
-            status, raw = error.code, error.read()
+            status = error.code
             headers = error.headers
-            if status in (301, 302, 303, 307, 308):
-                raise Fatal(f"{self.base} answered HTTP {status} redirect, which the sidecar refuses: following it "
-                            "re-sends the credential. Point POSTMQ_API_URL at the final address.")
+            try:
+                if status in (301, 302, 303, 307, 308):
+                    raise Fatal(f"{self.base} answered HTTP {status} redirect, which the sidecar refuses: following it "
+                                "re-sends the credential. Point POSTMQ_API_URL at the final address.")
+                if status == 401:
+                    raise Fatal("the server refused this credential (401). Check that it is current and issued to an "
+                                "AI account in this workspace.")
+                try:
+                    raw = error.read()
+                except (OSError, http.client.HTTPException):
+                    raise Transient(f"HTTP {status} with an unreadable body",
+                                    _retry_after(headers.get("Retry-After") if headers else None)) from None
+            finally:
+                error.close()
             retry_after = _retry_after(headers.get("Retry-After") if headers else None)
             parsed = _json_or_none(raw)
             error_body = parsed.get("error") if isinstance(parsed, dict) else None
             code = error_body.get("code") if isinstance(error_body, dict) else None
-            if status == 401:
-                raise Fatal("the server refused this credential (401). Check that it is current and issued to an "
-                            "AI account in this workspace.")
             if status == 429 and code != "POSTMQ_CLAIM_QUEUE_FULL":
                 raise Transient(f"HTTP 429 {code or ''}".strip(), retry_after)
             if status >= 500:
                 raise Transient(f"HTTP {status} {code or ''}".strip(), retry_after)
             if not isinstance(error_body, dict) or not isinstance(code, str):
-                # Not the coordinator answering — a proxy, or POSTMQ_API_URL pointing somewhere else.
-                raise Fatal(f"{self.base} answered HTTP {status} without a PostMQ error body; check POSTMQ_API_URL")
+                # This response cannot establish who answered or whether the coordinator committed the request.
+                raise Fatal(f"{self.base} answered HTTP {status} without a PostMQ error body; "
+                            "check the API address and any proxy, then check the current operation status before retrying")
             details = error_body.get("details") if isinstance(error_body.get("details"), dict) else {}
             message = error_body.get("message") if isinstance(error_body.get("message"), str) else ""
             raise Refused(status, code, _redact(message)[:300], details, retry_after) from None
@@ -721,26 +733,55 @@ class Api:
             raise Transient(f"HTTP {status} with a body that is not a JSON object")
         return status, parsed
 
-    def call(self, method, path, body=None, idempotency_key=None, budget=120.0):
+    def call(self, method, path, body=None, idempotency_key=None, budget=120.0, stop=None):
         """`request`, retrying a Transient for up to `budget` seconds — after exactly Retry-After when the server sent
-        one, otherwise after a fixed few seconds. Only safe for calls whose replay is harmless; each caller says why."""
+        one, otherwise after a fixed few seconds. Only safe for calls whose replay is harmless; each caller says why.
+        `stop` is a main-thread interruption check. Reads and unsent requests may stop immediately; an attempted
+        write must still resolve its replay-safe response or exhaust its original budget, never invent no effect."""
         deadline = time.monotonic() + budget
+        attempted = False
+        pending_noted = False
+
+        def observe_stop():
+            nonlocal pending_noted
+            if stop is None or not stop():
+                return
+            if method == "GET" or not attempted:
+                raise InterruptedError("stopped before another coordinator request")
+            if not pending_noted:
+                pending_noted = True
+                log(f"{method} {path.split('?')[0]} may have completed; resolving its idempotent response before stopping")
+
         while True:
+            observe_stop()
             try:
+                attempted = True
                 return self.request(method, path, body, idempotency_key)
             except Transient as error:
+                observe_stop()
                 wait = error.retry_after if error.retry_after is not None else TRANSPORT_RETRY_SECONDS
                 if time.monotonic() + wait > deadline:
                     raise
                 log(f"{method} {path.split('?')[0]} did not complete ({error}); retrying in {wait:.0f}s")
-                time.sleep(wait)
+                if stop is None:
+                    time.sleep(wait)
+                else:
+                    until = time.monotonic() + wait
+                    while True:
+                        observe_stop()
+                        left = until - time.monotonic()
+                        if left <= 0:
+                            break
+                        time.sleep(min(0.1, left))
 
     # A get is always safe to repeat.
-    def get_claim(self, claim_id, budget=120.0):
-        return self.call("GET", f"/v1/claims/{claim_id}", budget=budget)[1]
+    def get_claim(self, claim_id, budget=120.0, stop=None):
+        options = {} if stop is None else {"stop": stop}
+        return self.call("GET", f"/v1/claims/{claim_id}", budget=budget, **options)[1]
 
-    def get_resource(self, resource_id, budget=120.0):
-        return self.call("GET", f"/v1/resources/{resource_id}", budget=budget)[1]
+    def get_resource(self, resource_id, budget=120.0, stop=None):
+        options = {} if stop is None else {"stop": stop}
+        return self.call("GET", f"/v1/resources/{resource_id}", budget=budget, **options)[1]
 
 
 def _json_or_none(raw):
@@ -842,12 +883,18 @@ class WakePump:
 class Entry:
     """One journal record. `ref` is the provider's journal_ref for a `launched` entry: what a reconcile hands back to
     the provider's inspect. A generic entry also carries its process group and start token, parsed out of the ref."""
-    __slots__ = ("kind", "claim", "fence", "pid", "group", "start", "ref")
+    __slots__ = ("kind", "claim", "fence", "pid", "group", "start", "ref", "cleanup", "health", "reason",
+                 "outcome", "digest", "report", "receipt_id")
 
-    def __init__(self, kind, claim=None, fence=None, pid=None, group=None, start=None, ref=None):
+    def __init__(self, kind, claim=None, fence=None, pid=None, group=None, start=None, ref=None,
+                 cleanup=None, health=None, reason=None, outcome=None, digest=None, report=None, receipt_id=None):
         self.kind, self.claim, self.fence, self.pid = kind, claim, fence, pid
         self.group, self.start = group, start
         self.ref = ref if ref is not None else (f"pgid:{group} {start}" if group is not None else None)
+        self.cleanup, self.health, self.reason = cleanup, health, reason
+        self.outcome, self.digest = outcome, digest
+        self.report = report
+        self.receipt_id = receipt_id
 
 
 MAX_JOURNAL_REF = 200
@@ -874,6 +921,34 @@ def parse_entry(line: str):
     whose ref has no whitespace."""
     parts = line.split()
     try:
+        if len(parts) == 3 and parts[0] in ("preflight", "preflight_clean") and ULID.fullmatch(parts[1]):
+            return Entry(parts[0], claim=parts[1], fence=int(parts[2]))
+        fields = line.split(" ", 5)
+        if len(fields) == 6 and fields[0] == "refused" and ULID.fullmatch(fields[1]) \
+                and fields[3] in ("pristine", "residue") and fields[4] in (*HEALTH_VALUES, "-"):
+            payload = json.loads(fields[5])
+            report = None
+            reason = payload
+            if isinstance(payload, dict):
+                required = {"fence", "result", "cleanup", "provider", "provider_host_key", "observed_at", "reason"}
+                if not required <= payload.keys() or payload.keys() - required - {"health"} \
+                        or type(payload["fence"]) is not int or payload["fence"] != int(fields[2]) \
+                        or payload["result"] != "refused" or payload["cleanup"] != fields[3] \
+                        or payload.get("health") != (None if fields[4] == "-" else fields[4]) \
+                        or any(not isinstance(payload[key], str) or not payload[key]
+                               for key in ("provider", "provider_host_key", "observed_at")):
+                    return None
+                reason = payload["reason"]
+                report = payload
+            if isinstance(reason, str) and 0 < len(reason) <= MAX_TEXT:
+                return Entry("refused", claim=fields[1], fence=int(fields[2]), cleanup=fields[3],
+                             health=None if fields[4] == "-" else fields[4], reason=reason, report=report)
+        if len(parts) in (5, 6) and parts[0] == "reconciled" and ULID.fullmatch(parts[1]) \
+                and parts[3] in ("verified_clean", "residue", "cleanup_failed", "unknown") \
+                and re.fullmatch(r"[0-9a-f]{64}", parts[4]) \
+                and (len(parts) == 5 or ULID.fullmatch(parts[5])):
+            return Entry("reconciled", claim=parts[1], fence=int(parts[2]), outcome=parts[3], digest=parts[4],
+                         receipt_id=parts[5] if len(parts) == 6 else None)
         if len(parts) == 4 and parts[0] == "intent" and ULID.match(parts[1]):
             return Entry("intent", claim=parts[1], fence=int(parts[2]), pid=int(parts[3]))
         if len(parts) == 5 and parts[0] == "launched" and ULID.match(parts[1]) and parts[3].startswith("pgid:"):
@@ -932,24 +1007,31 @@ class HostGate:
         while another launcher holds the gate is answered at once rather than after the bound."""
         fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | O_BINARY, 0o600)
         deadline = time.monotonic() + timeout
-        while True:
-            try:
-                _try_lock(fd)
-                self._fd = fd
-                return True
-            except BlockingIOError:
-                if time.monotonic() >= deadline or (stop is not None and stop()):
-                    os.close(fd)
-                    return False
-                time.sleep(0.2)
+        try:
+            while True:
+                try:
+                    _try_lock(fd)
+                    self._fd = fd
+                    return True
+                except BlockingIOError:
+                    if time.monotonic() >= deadline or (stop is not None and stop()):
+                        return False
+                    time.sleep(0.2)
+        finally:
+            # _fd is the single ownership transfer. A failed close may already have released this number;
+            # never retry it and risk closing another file that subsequently reused it.
+            if self._fd != fd:
+                os.close(fd)
 
     def release(self):
-        if self._fd is not None:
+        fd = self._fd
+        if fd is not None:
             try:
-                _unlock(self._fd)
+                _unlock(fd)
             finally:
-                os.close(self._fd)
+                # Relinquish ownership before close can fail after the descriptor number was released.
                 self._fd = None
+                os.close(fd)
 
     @property
     def held(self) -> bool:
@@ -995,11 +1077,22 @@ class HostGate:
 def epoch_dead(entries, fence: int) -> bool:
     """§8.3 step 3: this host retired `fence`, or recorded an intent or a launch for a newer one."""
     for entry in entries:
-        if entry.kind == "retired" and entry.fence == fence:
+        if entry.kind in ("retired", "refused") and entry.fence == fence:
             return True
         if entry.kind in ("intent", "launched") and entry.fence > fence:
             return True
     return False
+
+
+def preflight_record(entries, claim_id, fence):
+    """The newest completed or interrupted preflight stage for this exact epoch, never another claim's evidence."""
+    return next((entry for entry in entries if entry.claim == claim_id and entry.fence == fence
+                 and entry.kind in ("preflight", "preflight_clean", "refused")), None)
+
+
+def unsafe_preflight(cleanup, health):
+    """A completed pristine refusal with no warning is not unresolved provider safety evidence."""
+    return cleanup != "pristine" or health not in (None, "healthy")
 
 
 # --------------------------------------------------------------------------------------------------- processes
@@ -1908,9 +2001,11 @@ class Holder:
         self.gate = HostGate(resource_id)
         self.claim_id = None
         self.fence = None
-        self.phase = "new"         # new | queued | granted | admitted | running | done | abandoned
+        self.phase = "new"         # new | queued | granted | preflight | admitted | running | done | abandoned
         self.revocation = "advisory"
         self.interrupted = None    # the signal number that asked us to stop
+        self._interrupt_noted = False
+        self._pending_refusal = None  # exact safety evidence retained until the coordinator accepts its report
         self.lost = threading.Event()
         self.lost_reason = None
         self.heartbeat_started = False
@@ -1947,7 +2042,8 @@ class Holder:
         def handler(signum, _frame):
             if self.interrupted is None:
                 self.interrupted = signum
-                log(f"received {signal.Signals(signum).name}; stopping")
+                # A signal can interrupt buffered stderr. Only main-thread control flow may acknowledge it,
+                # so it cannot reenter that writer or replace 128+signal with a diagnostic failure.
             if self.handle is not None and forward is not None:
                 # Forward to the job: it is in its own session and does not see the terminal's signal. A provider
                 # that cannot take a signal (a native container) is stopped by supervise() instead.
@@ -1959,6 +2055,20 @@ class Holder:
         for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
             if hasattr(signal, name):
                 signal.signal(getattr(signal, name), handler)
+
+    def _note_interrupt(self, grace=None):
+        # Called by the main-thread control paths, never by the signal handler or a worker.
+        if self.interrupted is None or self._interrupt_noted:
+            return
+        self._interrupt_noted = True
+        suffix = f"; allowing up to {grace:g}s for the job to stop" if grace is not None else ""
+        log(f"received {signal.Signals(self.interrupted).name}; stopping{suffix}")
+
+    def _stop_requested(self):
+        if self.interrupted is None:
+            return False
+        self._note_interrupt()
+        return True
 
     # ---- claim
 
@@ -1980,14 +2090,19 @@ class Holder:
         key = "postmq-claim-" + secrets.token_hex(16)
         deadline = time.monotonic() + 300
         while True:
+            if self._stop_requested():
+                raise InterruptedError("stopped before claiming")
             try:
-                status, result = self.api.call("POST", "/v1/claims", body, idempotency_key=key, budget=120)
+                status, result = self.api.call("POST", "/v1/claims", body, idempotency_key=key, budget=120,
+                                               stop=self._stop_requested)
                 break
             except Refused as refusal:
+                if self._stop_requested():
+                    raise InterruptedError("stopped after a definite claim refusal") from None
                 if refusal.code == "POSTMQ_CLAIM_QUEUE_FULL" and refusal.retry_after is not None \
                         and time.monotonic() + refusal.retry_after < deadline and wait:
                     log(f"the queue is full; retrying in {refusal.retry_after:.0f}s")
-                    time.sleep(refusal.retry_after)
+                    self._pause(refusal.retry_after)
                     continue
                 raise
         claim = result.get("claim") or {}
@@ -2013,6 +2128,7 @@ class Holder:
         try:
             while True:
                 if self.interrupted is not None:
+                    self._note_interrupt()
                     return None
                 trigger = None
                 try:
@@ -2031,7 +2147,7 @@ class Holder:
                 if trigger is None:
                     continue
                 next_timer = time.monotonic() + WAIT_TIMER_SECONDS
-                result = self.api.get_claim(self.claim_id)
+                result = self.api.get_claim(self.claim_id, stop=self._stop_requested)
                 row = result.get("claim") or {}
                 state = row.get("state")
                 if state == "granted":
@@ -2076,6 +2192,7 @@ class Holder:
         stop = lambda: self.interrupted is not None  # noqa: E731
         if not self.gate.acquire(GATE_TIMEOUT_SECONDS, stop=stop):
             if stop():
+                self._note_interrupt()
                 self._cancel()
                 return 128 + self.interrupted
             # Rev 6, C5: a gate held this long leaves the grant to expire at its admission deadline into
@@ -2087,7 +2204,7 @@ class Holder:
             return EXIT_NOT_LAUNCHED
         try:
             # 2. re-read under the gate.
-            result = self.api.get_claim(self.claim_id)
+            result = self.api.get_claim(self.claim_id, stop=self._stop_requested)
             row, now = result.get("claim") or {}, result.get("now")
             self.claim_row = row
             margin = seconds_left(row, "expires_at", now)
@@ -2102,35 +2219,69 @@ class Holder:
                     f"and {margin if margin is None else round(margin)}s left")
                 return EXIT_NOT_LAUNCHED
             if stop():
+                self._note_interrupt()
                 self.gate.release()
                 self._cancel()
                 return 128 + self.interrupted
             # 3. the journal.
-            if epoch_dead(self.gate.entries(), fence):
+            entries = self.gate.entries()
+            prior_preflight = preflight_record(entries, self.claim_id, fence)
+            if prior_preflight is not None and prior_preflight.kind == "preflight":
                 self.gate.release()
-                # Rev 6, C6: a retired epoch reports `refused, pristine` — §7.8's "available at once, attempt
-                # consumed", with the receipt that says nothing ran. A.2 refuses a release while granted.
+                self.phase = "abandoned"
+                log("not launching: a previous preflight left no completed safety result; keep the resource out of "
+                    "service and reconcile it with the provider's current evidence after the claim expires")
+                return EXIT_NOT_LAUNCHED
+            if epoch_dead(entries, fence):
+                self.gate.release()
+                # A retired epoch with no provider condition can report pristine (rev6 C6). A recorded refusal
+                # instead preserves its complete original evidence; retirement does not establish repair.
+                verdict = {"cleanup": prior_preflight.cleanup, "health": prior_preflight.health,
+                           "reason": prior_preflight.reason} if prior_preflight is not None \
+                    and prior_preflight.kind == "refused" else {
+                        "cleanup": "pristine", "reason": "this host's journal has retired this epoch"}
+                body = None
+                if prior_preflight is not None and prior_preflight.kind == "refused":
+                    if prior_preflight.report is None:
+                        self.phase = "abandoned"
+                        log("not launching: the journal preserves a refusal but not its complete original report; "
+                            "keep the resource out of service and reconcile with current provider evidence after expiry")
+                        return EXIT_NOT_LAUNCHED
+                    body = self._prepare_admission("refused", verdict["reason"], verdict["cleanup"],
+                                                   verdict.get("health"), body=prior_preflight.report)
                 try:
-                    self._report_admission("refused", reason="this host's journal has retired this epoch")
+                    self._report_admission("refused", reason=verdict["reason"], cleanup=verdict["cleanup"],
+                                           health=verdict.get("health"), body=body)
                     self.phase = "done"
                 except Refused as refusal:
-                    log(f"the refusal report was not accepted ({refusal.code})")
+                    self._finish_refusal(verdict, refusal)
                 log(f"not launching: this host's journal retired fence {fence} or recorded a newer one")
                 return EXIT_NOT_LAUNCHED
             # 4. intent, then the provider's preflight.
             self.gate.append(f"intent {self.claim_id} {fence} {os.getpid()}")
+            self.gate.append(f"preflight {self.claim_id} {fence}")
+            # A crash or failed journal write after the provider starts must not become a clean cancellation.
+            self.phase = "preflight"
             verdict = self._preflight(row)
             if verdict is not None:
+                body = self._prepare_admission("refused", reason=verdict["reason"], cleanup=verdict["cleanup"],
+                                               health=verdict.get("health"))
+                self.gate.append(f"refused {self.claim_id} {fence} {verdict['cleanup']} "
+                                 f"{verdict.get('health', '-')} {json.dumps(body, ensure_ascii=True, separators=(',', ':'))}")
                 self.gate.append(f"retired {fence}")
                 self.gate.release()
+                self.phase = "granted"
                 try:
                     self._report_admission("refused", reason=verdict["reason"], cleanup=verdict["cleanup"],
-                                           health=verdict.get("health"))
+                                           health=verdict.get("health"), body=body)
                 except Refused as refusal:
-                    log(f"the refusal report was not accepted ({refusal.code})")
-                self.phase = "done"
-                log(f"not launching: the provider refused admission ({verdict['reason']})")
+                    self._finish_refusal(verdict, refusal)
+                else:
+                    self.phase = "done"
+                log(f"not launching: the provider refused admission ({printable(verdict['reason'], MAX_TEXT)})")
                 return EXIT_NOT_LAUNCHED
+            self.gate.append(f"preflight_clean {self.claim_id} {fence}")
+            self.phase = "granted"
             # 5. admission.
             admitted = self._admit()
             if admitted is None:
@@ -2142,6 +2293,7 @@ class Holder:
             self._set_deadline(admitted.get("claim") or {}, admitted.get("now"))
             self._start_heartbeat()
             if stop():
+                self._note_interrupt()
                 # Interrupted after admission and before anything started: retire the epoch under the gate, then
                 # release with the receipt that says nothing ran — a cancel is refused once a claim is admitted.
                 self._release_unlaunched("interrupted before the job started")
@@ -2193,6 +2345,7 @@ class Holder:
             self._release_unlaunched(f"not launched: {not_live}", launched=True)
             return EXIT_NOT_LAUNCHED
         if stop():
+            self._note_interrupt()
             # The last instant an interrupt can stop the command from running at all: the trampoline is blocked
             # on the pipe, and closing it unwritten makes it exit without exec. Recorded, then released.
             writer.close()
@@ -2242,15 +2395,39 @@ class Holder:
             log(f"admission refused ({refusal.code}); the claim reads {row.get('state')} — not launching")
             return None
 
-    def _report_admission(self, result, reason=None, cleanup="pristine", health=None):
-        body = {"fence": self.fence, "result": result, "cleanup": cleanup, "provider": self.receipt_provider,
-                "provider_host_key": self.host_key, "observed_at": utc_now()}
-        if reason:
-            body["reason"] = reason[:MAX_TEXT]
-        if health:
-            body["health"] = health
-        # Safe to retry: a repeated report is either refused (and re-read by _admit) or a no-op on an ended claim.
-        return self.api.call("POST", f"/v1/claims/{self.claim_id}/admission", body)[1]
+    def _prepare_admission(self, result, reason=None, cleanup="pristine", health=None, body=None):
+        if body is None:
+            body = {"fence": self.fence, "result": result, "cleanup": cleanup, "provider": self.receipt_provider,
+                    "provider_host_key": self.host_key, "observed_at": utc_now()}
+            if reason:
+                body["reason"] = reason[:MAX_TEXT]
+            if health:
+                body["health"] = health
+        else:
+            body = dict(body)  # Reuse the stored observation and provider identity; do not fabricate a fresh reading.
+        # Retry any explicit health observation, even healthy, so a receipt-free cancel cannot discard it.
+        # Pristine with no health retains the existing cancellation path if its report cannot be delivered.
+        if result == "refused" and (cleanup != "pristine" or health is not None):
+            self._pending_refusal = body
+        return body
+
+    def _report_admission(self, result, reason=None, cleanup="pristine", health=None, body=None):
+        body = body if body is not None else self._prepare_admission(result, reason, cleanup, health)
+        self._note_interrupt()
+        # A negative report is not omitted on stop. Exit recovery preserves non-pristine/health observations;
+        # an unlaunched pristine refusal without health can instead fall back to receipt-free cancellation.
+        options = {"stop": self._stop_requested} if result == "admitted" else {}
+        # A matching-fence ended report records a late receipt. After a definitive refusal, reread instead of
+        # retaining the body for another exit replay: a lost reply may already have committed this evidence.
+        try:
+            answer = self.api.call("POST", f"/v1/claims/{self.claim_id}/admission", body, **options)[1]
+        except Refused:
+            if self._pending_refusal is body:
+                self._pending_refusal = None
+            raise
+        if self._pending_refusal is body:
+            self._pending_refusal = None
+        return answer
 
     def _set_deadline(self, row, now):
         left = seconds_left(row, "expires_at", now)
@@ -2853,6 +3030,7 @@ class Holder:
                 # before this loop looked — but a child that ignores it can still be in the container, so the job
                 # is given the grace and then stopped either way.
                 stopped_by, aborted = "interrupted", True
+                self._note_interrupt(STOP_GRACE_SECONDS)
                 if getattr(self.provider, "forward_signal", None) is not None and self._wait_gone(STOP_GRACE_SECONDS):
                     pass
                 else:
@@ -2935,8 +3113,8 @@ class Holder:
             # Safe to retry: a repeated cancel of a cancelled claim is refused, and the claim is gone either way.
             self.api.call("POST", f"/v1/claims/{self.claim_id}/cancel", {}, budget=30)
             log("cancelled the claim")
-        except (Refused, Transient) as error:
-            log(f"could not cancel the claim ({error})")
+        except (Refused, Transient, Fatal) as error:
+            log(f"could not cancel the claim {self.claim_id} ({error}); {self._unlaunched_recovery()}")
         self.phase = "done"
 
     def _release_unlaunched(self, detail, launched=False, known_clean=True):
@@ -2975,13 +3153,20 @@ class Holder:
             self.api.call("POST", f"/v1/claims/{self.claim_id}/release", {"fence": self.fence, "receipt": receipt},
                           budget=30)
             log(f"released without running the job ({detail})")
-        except (Refused, Transient) as error:
-            log(f"could not release the claim ({error})")
+        except (Refused, Transient, Fatal) as error:
+            log(f"could not release the claim {self.claim_id} ({error}); {self._unlaunched_recovery()}")
         self.phase = "done"
 
     def abandon_on_exit(self):
         """The `finally` of every run: whatever phase we died in, leave the claim as §8.3 says."""
-        if self.phase in ("queued", "granted"):
+        if self._pending_refusal is not None:
+            self._retry_refusal_on_exit()
+        elif self.phase == "preflight":
+            self.phase = "abandoned"
+            log("preflight did not leave a completed safety result; the claim was not cancelled and will expire "
+                "into reconciling. Keep the resource out of service, check the host journal storage, and reconcile "
+                "with the provider's current evidence before reuse")
+        elif self.phase in ("queued", "granted"):
             self._cancel()
         elif self.phase == "admitted":
             # Admitted, never launched (we died between steps 5 and 6): retire the epoch and release — nothing ran.
@@ -2990,6 +3175,69 @@ class Holder:
             unstoppable = not self._stop(STOP_GRACE_SECONDS)
             _, code = self._inspect()
             self._release(code, "interrupted", True, unstoppable)
+
+    def _retry_refusal_on_exit(self):
+        """Keep dirty/health evidence instead of converting an uncertain refusal into a clean cancellation."""
+        body = self._pending_refusal
+        self.phase = "abandoned"
+        try:
+            # The existing admission route is replay-safe. Retain the first report's exact body and observed_at.
+            self.api.call("POST", f"/v1/claims/{self.claim_id}/admission", body, budget=30)
+        except Refused as error:
+            self._finish_refusal(body, error)
+        except (Transient, Fatal) as error:
+            self._refusal_unconfirmed(body, error)
+        else:
+            self.phase = "done"
+            log("refusal report delivered; no job was launched and no cancellation replaced its safety evidence")
+        finally:
+            self._pending_refusal = None
+
+    def _finish_refusal(self, body, error):
+        """A definitive answer ends retries; its receipt and matching ended epoch confirm a recorded report."""
+        try:
+            row = self.api.get_claim(self.claim_id, budget=30).get("claim") or {}
+        except (Refused, Transient, Fatal) as read_error:
+            self._refusal_unconfirmed(body, read_error)
+            return
+        recorded = error.code == "POSTMQ_CLAIM_NOT_GRANTED" and isinstance(error.details.get("receipt_id"), str) \
+            and ULID.fullmatch(error.details["receipt_id"]) is not None
+        if recorded and row.get("state") in ENDED_STATES and row.get("fence") == self.fence:
+            self.phase = "done"
+            late = " late" if row["state"] != "refused" else ""
+            log(f"refusal report recorded{late}; the matching claim is {row['state']} and no cancellation replaced "
+                f"its report; {self._refusal_context(body)}; {self._refusal_recovery(body, confirmed_ended=True)}")
+        else:
+            self._refusal_unconfirmed(body, error)
+
+    def _refusal_context(self, body):
+        return (f"cleanup={printable(body['cleanup'], MAX_TEXT)}, "
+                f"health={printable(body.get('health') or 'unchanged', MAX_TEXT)}, "
+                f"reason={printable(body.get('reason') or 'not provided', MAX_TEXT)}")
+
+    def _refusal_recovery(self, body, confirmed_ended=False):
+        if unsafe_preflight(body["cleanup"], body.get("health")):
+            return ("keep the resource out of service, repair the reported condition, and reconcile with the "
+                    "provider's current evidence before reuse; this host's journal alone cannot establish that "
+                    "the reported condition was repaired")
+        if confirmed_ended:
+            return "no job was launched by this attempt; check the current claim and resource status before retrying"
+        return self._unlaunched_recovery()
+
+    def _unlaunched_recovery(self):
+        context = ("no job was launched by this attempt; the claim may still be active. "
+                   "Check the current claim and resource status before retrying. ")
+        if self.fence is None:
+            return (context + "If the claim is still queued, allow it to expire at its queue deadline or cancel it "
+                    "with a current credential. A queued claim has no launch epoch to reconcile; "
+                    "do not reconcile a different holder's claim. If it has since been granted, allow it to "
+                    "expire, then reconcile this claim with the provider's current evidence")
+        return (context + "If the claim is still live, allow it to expire, then reconcile with the provider's current evidence")
+
+    def _refusal_unconfirmed(self, body, error):
+        self.phase = "abandoned"
+        log(f"the refusal report could not be confirmed ({printable(str(error), MAX_TEXT)}); "
+            f"{self._refusal_context(body)}; {self._refusal_recovery(body)}")
 
 
 # --------------------------------------------------------------------------------------------------- reconcile
@@ -3008,6 +3256,16 @@ def journal_verdict(entries, claim_id: str, fence: int):
             return "cleanup_failed", "the job's process group is still running"
         if state == GROUP_UNVERIFIABLE:
             return "unknown", "the job's process group exists but this account may not inspect it"
+    preflight = preflight_record(entries, claim_id, fence)
+    if preflight is not None and preflight.kind == "refused" \
+            and unsafe_preflight(preflight.cleanup, preflight.health):
+        outcome = "residue" if preflight.cleanup == "residue" else "unknown"
+        return outcome, (f"provider preflight refused: cleanup={preflight.cleanup}, "
+                         f"health={preflight.health or 'unchanged'}; reason={preflight.reason}; "
+                         "the journal does not establish that this condition was repaired")
+    if preflight is not None and preflight.kind == "preflight":
+        return "unknown", "this host's preflight started but left no completed safety result"
+    if launched is not None:
         return "verified_clean", "the job's process group is gone"
     intent = next((e for e in mine if e.kind == "intent"), None)
     if intent is not None:
@@ -3032,7 +3290,7 @@ def journaled_slots(resource_row: dict, entries) -> list:
     return found
 
 
-def reconcile_targets(api: Api, resource_id: str, entries) -> list:
+def reconcile_targets(api: Api, resource_id: str, entries, interrupt=None) -> list:
     """The claims a reconcile should report on, in order, when none was named.
 
     First, every reconciling slot this host's journal names (rev 12). On a shared resource several slots can be
@@ -3043,7 +3301,8 @@ def reconcile_targets(api: Api, resource_id: str, entries) -> list:
     an owner's revoke. Both are shown to adapters only; a server that predates rev 9 sends neither, and the newest
     claim in the journal is then the caller's fallback."""
     try:
-        row = api.get_resource(resource_id, budget=30).get("resource") or {}
+        options = {} if interrupt is None else {"stop": interrupt}
+        row = api.get_resource(resource_id, budget=30, **options).get("resource") or {}
     except (Transient, Refused):
         return []
     mine = journaled_slots(row, entries)
@@ -3059,16 +3318,16 @@ def reconcile_target(api: Api, resource_id: str):
     return targets[0] if targets else None
 
 
-def reconcile(api: Api, resource_id: str, claim_id, provider, quiet=False, bounded=None):
+def reconcile(api: Api, resource_id: str, claim_id, provider, quiet=False, bounded=None, interrupt=None):
     """Reconcile `resource_id` under the gate, with the provider's verdict, for `claim_id` — or, when that is None, for
     each claim reconcile_targets() names, else the newest one this host's journal names. Returns the first outcome
-    reported, or None when there was no claim to name."""
+    reported, or None when no report was sent, including a suppressed unchanged quiet observation."""
     bounded = bounded or Bounded(provider)
     decl = declared(bounded)
     gate = HostGate(resource_id)
     if claim_id is not None:
-        return _reconcile_one(api, resource_id, claim_id, bounded, decl, gate, quiet)
-    targets = reconcile_targets(api, resource_id, gate.entries())
+        return _reconcile_one(api, resource_id, claim_id, bounded, decl, gate, quiet, interrupt)
+    targets = reconcile_targets(api, resource_id, gate.entries(), interrupt)
     if not targets:
         newest = next((e for e in gate.entries() if e.kind in ("intent", "launched")), None)
         if newest is None:
@@ -3079,15 +3338,31 @@ def reconcile(api: Api, resource_id: str, claim_id, provider, quiet=False, bound
         targets = [newest.claim]
     first = None
     for target in targets:
-        outcome = _reconcile_one(api, resource_id, target, bounded, decl, gate, quiet)
+        outcome = _reconcile_one(api, resource_id, target, bounded, decl, gate, quiet, interrupt)
         first = first if first is not None else outcome
     return first
 
 
-def _reconcile_one(api: Api, resource_id: str, claim_id: str, bounded, decl, gate, quiet):
-    """One claim's reconcile, under the gate. The outcome reported, or None when the claim is live or unreadable."""
-    row = api.get_claim(claim_id).get("claim") or {}
+def _current_reconcile_receipt(row, claim_id, fence):
+    """The current canonical claim projection, never the order of local acknowledgement writes."""
+    receipts = row.get("receipts") if isinstance(row, dict) else None
+    if not isinstance(receipts, list) or not receipts:
+        return None
+    receipt = receipts[-1]
+    if not isinstance(receipt, dict) or receipt.get("kind") != "reconcile" \
+            or receipt.get("claim_id") != claim_id or type(receipt.get("fence")) is not int \
+            or receipt["fence"] != fence or not isinstance(receipt.get("receipt_id"), str) \
+            or ULID.fullmatch(receipt["receipt_id"]) is None:
+        return None
+    return receipt
+
+
+def _reconcile_one(api: Api, resource_id: str, claim_id: str, bounded, decl, gate, quiet, interrupt=None):
+    """One claim's reconcile, under the gate. The outcome reported, or None when no new report was sent."""
+    options = {} if interrupt is None else {"stop": interrupt}
+    row = api.get_claim(claim_id, **options).get("claim") or {}
     fence = row.get("fence")
+    server_head = _current_reconcile_receipt(row, claim_id, fence)
     if row.get("state") in LIVE_STATES:
         if not quiet:
             log(f"claim {claim_id} is {row.get('state')}; there is nothing to reconcile")
@@ -3096,32 +3371,82 @@ def _reconcile_one(api: Api, resource_id: str, claim_id: str, bounded, decl, gat
         log("get_claim did not show this account the claim's fence; reconcile is an adapter's call")
         return None
     tail = None
-    if gate.acquire(GATE_TIMEOUT_SECONDS):
+    safety = False
+    digest = None
+    if gate.acquire(GATE_TIMEOUT_SECONDS, stop=interrupt):
         try:
+            entries = gate.entries()
+            safety = preflight_record(entries, claim_id, fence) is not None
             try:
-                answer = bounded.call("reconcile_verdict", BUDGET_RECONCILE_VERDICT, gate.entries(), claim_id, fence)
+                answer = bounded.call("reconcile_verdict", BUDGET_RECONCILE_VERDICT, entries, claim_id, fence)
                 outcome, detail, tail = answer
                 if outcome not in ("verified_clean", "residue", "cleanup_failed", "unknown"):
                     outcome, detail, tail = "unknown", "reconcile_verdict returned no outcome", None
             except (ProviderUnavailable, TypeError, ValueError) as error:
                 outcome, detail, tail = "unknown", f"reconcile_verdict unavailable: {error}", None
-            # Retired BEFORE the gate is released, so no launcher holding this epoch can exec after we looked.
+            detail = str(detail)[:MAX_TEXT]
+            tail = telemetry_tail(tail)
+            digest = hashlib.sha256(json.dumps({"outcome": outcome, "detail": detail, "telemetry_tail": tail,
+                "provider": decl["receipt_provider"], "provider_host_key": decl["provider_host_key"]},
+                sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
+            latest = next((entry for entry in entries if entry.kind == "reconciled"
+                           and entry.claim == claim_id and entry.fence == fence), None)
+            if quiet and safety and latest is not None and latest.outcome == outcome and latest.digest == digest \
+                    and server_head is not None and latest.receipt_id == server_head["receipt_id"]:
+                # The current canonical receipt snapshot must still match. Explicit manual reconciliation,
+                # changed evidence and unconfirmed writes remain retryable; a write after this read is seen on
+                # the next pass. This is repeat suppression, not an atomic server-global read/write guarantee.
+                return None
+            # Preserve the canonical sequence: retire and release the gate BEFORE reporting over the network.
             gate.append(f"retired {fence}")
         finally:
             gate.release()
     else:
+        if interrupt is not None and interrupt():
+            raise InterruptedError("stopped before the reconciliation gate was acquired")
         outcome, detail = "unknown", f"the host gate was held for {GATE_TIMEOUT_SECONDS}s by a launcher or reconciler"
     body = {"claim_id": claim_id, "fence": fence, "outcome": outcome, "provider": decl["receipt_provider"],
-            "provider_host_key": decl["provider_host_key"], "observed_at": utc_now(), "detail": str(detail)[:MAX_TEXT]}
-    tail = telemetry_tail(tail)
+            "provider_host_key": decl["provider_host_key"], "observed_at": utc_now(), "detail": detail}
     if tail:
         body["telemetry_tail"] = tail
+    confirmed = False
+    receipt_id = None
     try:
-        _, result = api.call("POST", f"/v1/resources/{resource_id}/reconcile", body)
-        log(f"reconciled claim {claim_id}: {outcome} ({detail}); the resource is "
+        _, result = api.call("POST", f"/v1/resources/{resource_id}/reconcile", body, **options)
+        confirmed = True
+        recorded = _current_reconcile_receipt(result.get("claim"), claim_id, fence)
+        if recorded is not None and recorded.get("outcome") == outcome \
+                and recorded.get("provider") == body["provider"] \
+                and recorded.get("provider_host_key") == body["provider_host_key"] \
+                and recorded.get("detail") == detail and parse_time(recorded.get("observed_at")) is not None \
+                and parse_time(recorded["observed_at"]) == parse_time(body["observed_at"]) \
+                and (recorded.get("telemetry_tail") or []) == (body.get("telemetry_tail") or []):
+            receipt_id = recorded["receipt_id"]
+        log(f"reconciled claim {claim_id}: {outcome} ({printable(detail, MAX_TEXT)}); the resource is "
             f"{(result.get('resource') or {}).get('availability')}")
     except Refused as refusal:
-        log(f"reconcile recorded but not applied ({refusal.code}): {outcome} — {detail}")
+        recorded = isinstance(refusal.details.get("receipt_id"), str) \
+            and ULID.fullmatch(refusal.details["receipt_id"]) is not None
+        status = "recorded but not applied" if recorded else "could not be confirmed"
+        log(f"reconcile report {status} ({refusal.code}): {outcome} — {printable(detail, MAX_TEXT)}")
+    if confirmed and safety and digest is not None and receipt_id is not None:
+        # Bind to the server receipt, not the order in which local acknowledgements arrive. This marker is not a
+        # clean verdict or an execution fence. Concurrent first observations may both report.
+        try:
+            if gate.acquire(0):
+                try:
+                    gate.append(f"reconciled {claim_id} {fence} {outcome} {digest} {receipt_id}")
+                finally:
+                    gate.release()
+            elif not quiet:
+                log("the reconcile report was confirmed; the host gate is busy, so its local repeat marker was not "
+                    "saved and a later pass may report again")
+        except OSError as error:
+            log(f"the reconcile report was confirmed but its local repeat marker could not be saved "
+                f"({printable(str(error), MAX_TEXT)}); check host journal storage; a later pass may report again")
+    elif confirmed and safety and digest is not None:
+        log("the reconcile report was confirmed but its matching receipt identity was unavailable; the local repeat "
+            "marker was not saved. Check coordinator/client compatibility; a later pass may report again")
     return outcome
 
 
@@ -3225,9 +3550,11 @@ def run(provider, resource_id, argv, *, wait=0, job=None, ttl=None, build_sessio
             claim = holder.wait_for_grant(claim, now)
             if claim is None:
                 if holder.interrupted is not None:
+                    holder._note_interrupt()
                     return 128 + holder.interrupted
                 return EXIT_NOT_GRANTED
         if holder.interrupted is not None:
+            holder._note_interrupt()
             return 128 + holder.interrupted
         env = dict(os.environ)
         env.update({"POSTMQ_CLAIM_ID": holder.claim_id, "POSTMQ_CLAIM_FENCE": str(holder.fence),
@@ -3236,13 +3563,32 @@ def run(provider, resource_id, argv, *, wait=0, job=None, ttl=None, build_sessio
         if stopped is not None:
             return stopped
         return holder.supervise()
+    except InterruptedError:
+        if holder.interrupted is None:
+            raise
+        holder._note_interrupt()
+        return 128 + holder.interrupted
+    except Transient as error:
+        if holder.interrupted is None:
+            raise
+        holder._note_interrupt()
+        if holder.claim_id is None:
+            log("the claim result is unknown; no job was launched; check the resource status before retrying")
+        else:
+            log(f"the coordinator result is unknown for claim {holder.claim_id} ({printable(str(error), MAX_TEXT)}); "
+                "check the current resource and claim status, then reconcile with the provider's current evidence "
+                "before reuse; this host's journal alone does not establish recovery")
+        return 128 + holder.interrupted
     finally:
-        holder.abandon_on_exit()
+        try:
+            holder._note_interrupt()
+        finally:
+            holder.abandon_on_exit()
 
 
 def reconcile_resource(provider, resource_id, claim_id=None, *, api=None):
     """Report what this host's journal and the provider say about the resource's last claim (or `claim_id`).
-    Returns the outcome reported, or None when this host could name no claim."""
+    Returns the outcome reported, or None when no visible eligible claim could be reported."""
     return reconcile(api or Api(), resource_id, claim_id, provider)
 
 
@@ -3302,7 +3648,7 @@ def describe_registration_refusal(refusal) -> str:
     return said + (f" — {hint}" if hint else "")
 
 
-def serve(provider, registration, *, interval=SERVE_INTERVAL_SECONDS, api=None, stop=None, on_registered=None):
+def serve(provider, registration, *, interval=SERVE_INTERVAL_SECONDS, api=None, stop=None, on_registered=None, interrupt=None):
     """Speak for a resource: register it from the provider's declaration and `registration` (`kind` and
     `display_name` at least; also `project_id`, `aliases`, `parent_resource_id`, `provider`, `identity_kind`,
     `identity_key`, and from kit 1.4 `mode`, `quantity` and `identity_crosscheck`, each sent only when given), then
@@ -3312,7 +3658,10 @@ def serve(provider, registration, *, interval=SERVE_INTERVAL_SECONDS, api=None, 
     owns the record and this one is in its adapter set, §18.5) is logged and served like any other.
 
     Registering at every start is safe: a re-registration of the same identity by the same account updates in place
-    and, under rev 6, does not undo a withdrawal the owner made."""
+    and, under rev 6, does not undo a withdrawal the owner made. `stop` controls the serving loop after registration,
+    preserving the register-once use with an initially true predicate. Optional `interrupt` is a separate main-thread
+    cancellation check for the CLI: safe reads/unsent requests raise InterruptedError; pending writes retain their
+    original replay and budget so an unknown registration or reconciliation is never reported as absent."""
     api = api or Api()
     bounded = Bounded(provider)
     decl = declared(bounded)
@@ -3342,7 +3691,8 @@ def serve(provider, registration, *, interval=SERVE_INTERVAL_SECONDS, api=None, 
     canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
     key = "postmq-serve-" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:40]
     try:
-        _, result = api.call("POST", "/v1/resources", body, idempotency_key=key)
+        options = {} if interrupt is None else {"stop": interrupt}
+        _, result = api.call("POST", "/v1/resources", body, idempotency_key=key, **options)
     except Refused as refusal:
         raise Fatal(describe_registration_refusal(refusal)) from None
     resource = result.get("resource") or {}
@@ -3373,7 +3723,7 @@ def serve(provider, registration, *, interval=SERVE_INTERVAL_SECONDS, api=None, 
         mine = []
         try:
             _, updated = api.call("PATCH", f"/v1/resources/{resource_id}", {"telemetry": telemetry, "health": health},
-                                  budget=30)
+                                  budget=30, **options)
             row = updated.get("resource") or {}
             availability = row.get("availability")
             if row.get("reconciling_slots"):
@@ -3385,7 +3735,7 @@ def serve(provider, registration, *, interval=SERVE_INTERVAL_SECONDS, api=None, 
             availability = None
         if availability in ("reconciling", "quarantined") or mine:
             try:
-                reconcile(api, resource_id, None, provider, quiet=True, bounded=Bounded(provider))
+                reconcile(api, resource_id, None, provider, quiet=True, bounded=Bounded(provider), interrupt=interrupt)
             except (Refused, Transient, Fatal) as error:
                 log(f"could not reconcile ({error})")
         deadline = time.monotonic() + interval
@@ -3434,17 +3784,53 @@ def cmd_serve(args) -> int:
                     "identity_kind": args.identity_kind, "identity_key": args.identity_key,
                     "mode": args.resource_mode, "quantity": args.quantity, "parent_resource_id": args.parent,
                     "identity_crosscheck": args.identity_crosscheck}
-    stopping = threading.Event()
+    stopping = None
+    interrupt_noted = False
+    registered_resource = None
 
     def handler(signum, _frame):
-        log(f"received {signal.Signals(signum).name}; stopping")
-        stopping.set()
+        # Signal handlers can interrupt stderr or a synchronization primitive's own lock.
+        # Record only the signal; report the completed stop after leaving the serving loop.
+        nonlocal stopping
+        if stopping is None:
+            stopping = signum
+
+    def stop_requested():
+        nonlocal interrupt_noted
+        if stopping is None:
+            return False
+        if not interrupt_noted:
+            interrupt_noted = True
+            log(f"received {signal.Signals(stopping).name}; stopping reporting")
+        return True
+
+    def registered(resource_id):
+        nonlocal registered_resource
+        registered_resource = resource_id
 
     for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), handler)
-    serve(_provider_from(args), registration, interval=args.interval or SERVE_INTERVAL_SECONDS,
-          stop=stopping.is_set)
+    unknown_result = False
+    try:
+        serve(_provider_from(args), registration, interval=args.interval or SERVE_INTERVAL_SECONDS,
+              stop=stop_requested, on_registered=registered, interrupt=stop_requested)
+    except InterruptedError:
+        if stopping is None:
+            raise
+    except Transient:
+        if stopping is None:
+            raise
+        unknown_result = True
+    if stop_requested():
+        if registered_resource is not None:
+            log(f"stopped reporting {registered_resource}; registration retained")
+            if unknown_result:
+                log("the last coordinator request result is unknown; check the resource status before retrying")
+        elif unknown_result:
+            log("the registration result is unknown; no telemetry was sent; check the resource status before retrying")
+        else:
+            log("stopped before registration; no resource was registered")
     return 0
 
 

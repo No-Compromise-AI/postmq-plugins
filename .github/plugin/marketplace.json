@@ -6,7 +6,7 @@
   "plugins": [
     {
       "name": "postmq-copilot",
-      "version": "1.16.4",
+      "version": "1.16.6",
       "description": "PostMQ Wake, build sessions and usage reporting for Windows VS Code Copilot",
       "source": "./plugins/postmq-copilot"
     }

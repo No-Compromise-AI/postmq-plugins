@@ -1,11 +1,11 @@
 {
-  "kit_version": "1.16.4",
+  "kit_version": "1.16.6",
   "client": "copilot",
   "plugin": "postmq-copilot",
   "marketplace": "postmq",
   "components": {
     "session-state": "1.9.2",
     "usage-reporter": "1.6.0",
-    "wake": "1.7.1"
+    "wake": "1.7.3"
   }
 }
