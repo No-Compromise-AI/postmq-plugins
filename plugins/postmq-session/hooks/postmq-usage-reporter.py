@@ -149,11 +149,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-REPORTER_VERSION = "1.5.0"
+REPORTER_VERSION = "1.6.0"
 AGENT = "claude-code"
 AGENT_CODEX = "codex"
 AGENT_ZCODE = "zcode"
 AGENT_ANTIGRAVITY = "antigravity"
+AGENT_COPILOT = "copilot"
 TOOL_NAME = "record_build_session_usage"
 DEFAULT_MCP_URL = "https://mcp.postmq.com/"
 REST_ROUTE = "/v1/usage"
@@ -1649,6 +1650,78 @@ def _subagent_files(transcript_path: str) -> list:
     return sorted(glob.glob(os.path.join(d, sid, "subagents", "*.jsonl")))
 
 
+def _copilot_id(header: dict) -> str | None:
+    if header.get("type") != "session.start":
+        return None
+    sid = header.get("data", {}).get("sessionId")
+    if isinstance(sid, str) and re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", sid):
+        return sid
+    return None
+
+
+def copilot_session_id(path: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return _copilot_id(json.loads(handle.readline()))
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _copilot_snapshots(transcript_path: str, expected_session: str | None = None):
+    snapshots = {}
+    usage_ids = {}
+    try:
+        with open(transcript_path, encoding="utf-8") as handle:
+            session = _copilot_id(json.loads(handle.readline()))
+            if session is None or (expected_session is not None and session != expected_session):
+                return {}, False
+            for line in handle:
+                event = json.loads(line)
+                if event.get("type") != "session.usage_record":
+                    continue
+                usage = event["data"]["usage"]
+                accounting = usage["accounting"]
+                if accounting["sourceSessionId"] != session:
+                    # A fork inherits replayable history. Its new session must not rebill its parent.
+                    continue
+                sequence = accounting["sequence"]
+                billing_id = accounting["usageId"]
+                if type(sequence) is not int or sequence < 1 or not isinstance(billing_id, str) or not billing_id:
+                    return {}, False
+                counts = {}
+                for token in usage["copilotUsage"]["tokenDetails"]:
+                    name, count = token["tokenType"], token["tokenCount"]
+                    if not isinstance(name, str) or type(count) is not int or count < 0:
+                        return {}, False
+                    if count and name not in ("input", "output", "cache_read", "cache_write"):
+                        label = name if re.fullmatch(r"[a-z][a-z_]{0,39}", name) else "unrecognized"
+                        _log(f"Unsupported Copilot billing token class: {label}. No usage was written.")
+                        return {}, False
+                    counts[name] = counts.get(name, 0) + count
+                # SDK inputTokens includes cache hits/writes. The billing breakdown separates them.
+                write = counts.get("cache_write", 0)
+                model = usage["model"]
+                timestamp = event["timestamp"]
+                if not isinstance(model, str) or not model or not isinstance(timestamp, str) or not timestamp:
+                    return {}, False
+                snapshot = {"usage": {
+                    "input_tokens": counts.get("input", 0),
+                    "output_tokens": counts.get("output", 0),
+                    "cache_read_input_tokens": counts.get("cache_read", 0),
+                    "cache_creation": {"ephemeral_1h_input_tokens": write} if usage.get("cacheTtlSeconds") == 3600
+                    else {"ephemeral_5m_input_tokens": write},
+                }, "sidechain": False, "timestamp": timestamp, "model": model}
+                if (sequence in snapshots and snapshots[sequence] != snapshot
+                        or billing_id in usage_ids and usage_ids[billing_id] != sequence):
+                    return {}, False
+                snapshots[sequence] = snapshot
+                usage_ids[billing_id] = sequence
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {}, False
+    # A partial/compacted transcript must not replace the complete backend usage row.
+    return snapshots, not snapshots or min(snapshots) == 1 and max(snapshots) == len(snapshots)
+
+
 def classify(transcript_path: str) -> str:
     """Which client wrote this transcript — read ONCE, per report.
 
@@ -1667,10 +1740,12 @@ def classify(transcript_path: str) -> str:
         return AGENT_ZCODE
     if _is_codex_transcript(transcript_path):
         return AGENT_CODEX
+    if copilot_session_id(transcript_path):
+        return AGENT_COPILOT
     return AGENT
 
 
-def aggregate(transcript_path: str, agent: str | None = None) -> dict:
+def aggregate(transcript_path: str, agent: str | None = None, *, client_session_id: str | None = None) -> dict:
     """Sum the main transcript + its sub-agent transcripts into a usage dict.
     Cache-read dominates by ~1000x, so the four billable input classes are
     kept separate — exactly the five classes PostMQ stores.
@@ -1690,7 +1765,8 @@ def aggregate(transcript_path: str, agent: str | None = None) -> dict:
         return aggregate_zcode(transcript_path)
     if agent == AGENT_CODEX:
         return aggregate_codex(transcript_path)
-    snapshots, readable = _claude_snapshots(transcript_path)
+    snapshots, readable = (_copilot_snapshots(transcript_path, client_session_id) if agent == AGENT_COPILOT
+                           else _claude_snapshots(transcript_path))
     if not readable:
         tot["_unreadable"] = True
     _fold(snapshots, tot)
@@ -1715,21 +1791,33 @@ def _claude_snapshots(transcript_path: str):
     return snapshots, readable
 
 
-def aggregate_by_build_session(transcript_path: str, boundaries: list) -> dict:
-    """A Claude Code transcript's totals SPLIT at build-session boundaries: `{build session id: aggregate}`,
+def aggregate_by_build_session(transcript_path: str, boundaries: list, agent: str = AGENT,
+                               client_session_id: str | None = None) -> dict:
+    """A Claude Code or Copilot transcript's totals split at build-session boundaries: `{build session id: aggregate}`,
     in the order the build sessions first appear.
 
     `boundaries` is `[(epoch seconds, build session id), ...]` as `read_boundaries` returns it. A turn
     belongs to the build session whose boundary is the latest at or before the turn's own timestamp;
-    a turn before the first boundary belongs to the FIRST build session, which is exactly what a
-    one-session transcript always reported; a turn with no readable timestamp belongs to the LATEST,
-    which is what the pointer says. One read of the transcript serves every build session, so the
-    parts always add up to the whole. (GitHub #1387 item 7.)"""
-    snapshots, readable = _claude_snapshots(transcript_path)
+    for Claude Code pre-boundary turns go to the first build session and undated turns to the
+    latest. Copilot omits calls made before PostMQ state opened and refuses an undated call.
+    One read of the transcript serves every build session. (GitHub #1387 item 7.)"""
+    snapshots, readable = (_copilot_snapshots(transcript_path, client_session_id) if agent == AGENT_COPILOT
+                           else _claude_snapshots(transcript_path))
     order = list(dict.fromkeys(bsid for _t, bsid in boundaries))
     groups = {bsid: {} for bsid in order}
+    unowned = 0
     for key, snap in snapshots.items():
+        if agent == AGENT_COPILOT:
+            timestamp = _epoch(snap["timestamp"])
+            if timestamp is None:
+                readable = False
+                continue
+            if timestamp < boundaries[0][0]:
+                unowned += 1
+                continue
         groups[_boundary_owner(snap.get("timestamp"), boundaries)][key] = snap
+    if unowned:
+        _log(f"Excluded {unowned} Copilot model calls before the first PostMQ build session.")
     out = {}
     for bsid in order:
         tot = _empty_total()
@@ -2566,9 +2654,12 @@ def run(hook: dict, *, dry_run: bool = False, rest: bool = False,
         reading_agent = agent
     else:
         reading_agent = classify(transcript)
+    if reading_agent == AGENT_COPILOT and copilot_session_id(transcript) != claude_session_id:
+        _log("Copilot hook session id did not match the transcript. No usage was written.")
+        return 1
     # Build-session BOUNDARIES (GitHub #1387 item 7). Without them a second build session opened in
-    # the same conversation took the whole transcript. Only a Claude Code transcript can be split:
-    # it records each turn's own time and its counts are per turn. Codex counts cumulatively and
+    # the same conversation took the whole transcript. Claude Code and Copilot can be split:
+    # they record each call's own timestamp and counts. Codex counts cumulatively and
     # ZCode and Antigravity are read through other shapes, so for them the whole transcript still
     # goes to the pointer's build session — and the log says so rather than splitting by a guess.
     # An explicit build session (POSTMQ_BUILD_SESSION_ID, --backfill, --build-session) is an
@@ -2581,22 +2672,23 @@ def run(hook: dict, *, dry_run: bool = False, rest: bool = False,
         # it instead would count every turn already reported to the logged build sessions a second
         # time — rows A=4, B=2 and then C=6 for a six-turn transcript. (Found by Codex.)
         boundaries = _reconcile_pointer(boundaries, build_session_id, pointer_dir, pointer_names)
-    if len(dict.fromkeys(bsid for _t, bsid in boundaries)) < 2:
+    if len(dict.fromkeys(bsid for _t, bsid in boundaries)) < (1 if reading_agent == AGENT_COPILOT else 2):
         boundaries = []
-    elif reading_agent != AGENT:
+    elif reading_agent not in (AGENT, AGENT_COPILOT):
         _log(f"session {claude_session_id} opened {len(dict.fromkeys(b for _t, b in boundaries))} build "
              f"sessions, but a {reading_agent} transcript cannot be split by turn; attributing all of it "
              f"to {build_session_id}.")
         boundaries = []
 
     if boundaries:
-        split = aggregate_by_build_session(transcript, boundaries)
+        split = aggregate_by_build_session(transcript, boundaries, reading_agent, claude_session_id)
         totals = list(split.values())
         reports = [build_arguments(transcript, claude_session_id, bsid, tot, reading_agent)
                    for bsid, tot in split.items()]
         arguments = next(r for r in reports if r["build_session_id"] == build_session_id)
     else:
-        reading = aggregate(transcript, reading_agent)
+        reading = (aggregate(transcript, reading_agent, client_session_id=claude_session_id)
+                   if reading_agent == AGENT_COPILOT else aggregate(transcript, reading_agent))
         totals = [reading]
         arguments = build_arguments(transcript, claude_session_id, build_session_id,
                                     reading, reading_agent)
@@ -2660,7 +2752,7 @@ def run(hook: dict, *, dry_run: bool = False, rest: bool = False,
     # over a correct row, or a total quietly short of it. "Nothing at all" is no turns AND no
     # tokens, not merely no turns, because a Codex session interrupted before any task completed
     # can still have spent tokens worth recording.
-    if arguments["agent"] in (AGENT, AGENT_CODEX):
+    if arguments["agent"] in (AGENT, AGENT_CODEX, AGENT_COPILOT):
         if any(read_was_partial(t) for t in totals):
             _log(f"session {claude_session_id}: {transcript} (or one of its sub-agent transcripts) "
                  "could not be read in full, so these totals are short of the truth — refusing to "
@@ -2783,6 +2875,8 @@ def session_id_and_agent_for(transcript_path: str):
         found = zcode_session_id(transcript_path)
     elif agent == AGENT_CODEX:
         found = codex_session_id(transcript_path)
+    elif agent == AGENT_COPILOT:
+        found = copilot_session_id(transcript_path)
     else:
         found = None
     return found or os.path.splitext(os.path.basename(transcript_path))[0], agent

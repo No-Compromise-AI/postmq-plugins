@@ -89,9 +89,9 @@ valid_version() {
   printf '%s' "$1" | grep -Eq '^[0-9]{1,9}(\.[0-9]{1,9}){0,3}$'
 }
 
-# Which kit this is, read from the install stamp one directory above this script — `.claude/`,
-# `.codex/`, `.zcode/` or `.agents/` depending on the client, and each plugin's own root in the Claude
-# Code plugins. Found from the script's OWN location, so it needs no per-client variable, and read
+# Which kit this is, read from the install stamp one directory above this script. The directory
+# is `.claude/`, `.codex/`, `.zcode/`, `.agents/`, `.github/postmq/`, or the Claude Code plugin
+# root. Found from the script's OWN location, so it needs no per-client variable, and read
 # BEFORE the git check because a kit outside a repository is still a kit.
 #
 # It prints what is INSTALLED and never claims to know what is current: the PostMQ server names the
@@ -114,7 +114,11 @@ if [ -n "$kit_dir" ] && [ -f "$stamp" ]; then
   plugin="$(printf '%s' "$flat" | sed -n 's/.*"plugin"[[:space:]]*:[[:space:]]*"\([a-z0-9][a-z0-9-]*\)".*/\1/p')"
   marketplace="$(printf '%s' "$flat" | sed -n 's/.*"marketplace"[[:space:]]*:[[:space:]]*"\([a-z0-9][a-z0-9-]*\)".*/\1/p')"
   if [ -n "$plugin" ] && [ -n "$marketplace" ]; then
-    stamp_name="Claude Code plugin ${plugin}@${marketplace}"
+    if [ "$(stamp_value "$flat" client)" = "copilot" ]; then
+      stamp_name="VS Code Copilot plugin ${plugin}@${marketplace}"
+    else
+      stamp_name="Claude Code plugin ${plugin}@${marketplace}"
+    fi
   else
     plugin=""
     stamp_name="$(basename "$kit_dir")/postmq-kit.json"
@@ -131,8 +135,12 @@ if [ -n "$kit_dir" ] && [ -f "$stamp" ]; then
   if [ -n "$plugin" ]; then
     plugin_kit_version="$kit_version"
     plugin_components="$components"
-    say "  updated by its marketplace, never by copying files: claude plugin marketplace update ${marketplace},"
-    say "  then claude plugin update ${plugin}@${marketplace} (and any other PostMQ plugin installed), and restart."
+    if [ "$(stamp_value "$flat" client)" = "copilot" ]; then
+      say "  update through Chat: Update Plugins in VS Code, then start a new Copilot chat."
+    else
+      say "  updated by its marketplace, never by copying files: claude plugin marketplace update ${marketplace},"
+      say "  then claude plugin update ${plugin}@${marketplace} (and any other PostMQ plugin installed), and restart."
+    fi
   fi
 else
   say "  installed: unknown — no postmq-kit.json beside the kit's scripts, so nothing records which"
@@ -198,7 +206,7 @@ install_id_for() {
 
 known_client() {
   case "$1" in
-    claude-code|codex|zcode|antigravity) return 0 ;;
+    claude-code|codex|zcode|antigravity|copilot) return 0 ;;
   esac
   return 1
 }
@@ -338,8 +346,12 @@ stamp_in_project() {
 # root to find, and nothing is written, so the working directory only ever names a stamp to READ.
 advisory_stamp="$stamp"
 advisory_project="${kit_dir}/.."
+# The Copilot stamp and hooks share a directory one level deeper than other kits.
+case "$kit_dir" in
+  */.github/postmq) advisory_project="${kit_dir}/../.." ;;
+esac
 may_write=1
-if [ -n "$plugin" ] && [ -n "${CLAUDE_PLUGIN_ROOT:-}" ] \
+if [ -n "$plugin" ] && [ "$(stamp_value "$flat" client)" = "claude-code" ] && [ -n "${CLAUDE_PLUGIN_ROOT:-}" ] \
   && [ "$(cd "$CLAUDE_PLUGIN_ROOT" 2>/dev/null && pwd -P)" = "$(cd "$kit_dir" 2>/dev/null && pwd -P)" ]; then
   advisory_project="$(pwd -P)"
   if [ "$in_git" -eq 1 ]; then
@@ -373,8 +385,15 @@ elif [ -n "$plugin" ]; then
   # A plugin's own stamp names no project and must never be given an id.
   advisory_stamp=""
 fi
+stamp_parent="$advisory_project"
+case "$advisory_stamp" in
+  */.github/postmq/postmq-kit.json)
+    stamp_parent="${advisory_project}/.github"
+    [ ! -L "$stamp_parent" ] || may_write=0
+    ;;
+esac
 if [ "$may_write" -eq 1 ] && [ -n "$advisory_stamp" ] && [ -f "$advisory_stamp" ] \
-  && stamp_in_project "$advisory_stamp" "$advisory_project"; then
+  && stamp_in_project "$advisory_stamp" "$stamp_parent"; then
   heal_stamp "$advisory_stamp" "$advisory_project"
 fi
 

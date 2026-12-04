@@ -68,6 +68,10 @@ kit exists to prevent.
    and a `session_history_entry_markdown` that carries what you verified in step 4 plus a short
    summary.
 
+   In the local Windows VS Code Copilot harness, use the build session ID injected by the
+   startup hook for this SDK session. Complete this step before archiving the chat. VS Code
+   can archive a chat without firing the termination hook that closes any remaining open session.
+
    `related_prs` takes the PRs themselves, not just their links: each entry needs a `url`, and the
    provider, number and repository are parsed from it — `github.com` and `dev.azure.com`, and also
    GitHub Enterprise and Azure DevOps Server, which are recognised by url SHAPE rather than by
@@ -108,6 +112,10 @@ kit exists to prevent.
 6. **Report what the session consumed.** `mcp__postmq__record_build_session_usage`, if a hook is not
    already doing it for you. It is idempotent per transcript, so a re-report overwrites and never
    double-counts.
+
+   With the Copilot usage component installed, the turn-stop and session-end hooks send the
+   usage from the SDK transcript. Keep their SDK-specific receipts and the installed scripts
+   available through the last turn so the final report can be sent.
 
    **On Antigravity nothing is doing it for you** — the kit wires no hook there — so this step is the
    only thing that records usage, and skipping it loses the session's numbers entirely. If the usage

@@ -2,9 +2,9 @@
   "schema_version": 1,
   "generator": "postmq/claude-plugin",
   "plugin_versions": {
-    "postmq-session": "1.15.0",
-    "postmq-wake": "1.15.0",
-    "postmq-claim": "1.15.0"
+    "postmq-session": "1.16.6",
+    "postmq-wake": "1.16.6",
+    "postmq-claim": "1.16.6"
   },
   "files": {
     ".claude-plugin/README.md": {
@@ -16,11 +16,11 @@
       "executable": false
     },
     "plugins/postmq-claim/.claude-plugin/plugin.json": {
-      "sha256": "e7d2dd62f97f602056dbee9e006ba5184696c1e85dfdca26abd502176e2e50ab",
+      "sha256": "750d9b6cb6f28ca2ee174f6cd994115f759edaea4d2b22615849b6e28a88741f",
       "executable": false
     },
     "plugins/postmq-claim/postmq-kit.json": {
-      "sha256": "a8df9b6ff4ee576875db8c9d0937849a0798e66f8285cb48ad1140591fc9efb9",
+      "sha256": "bc5e4e7dbd2751e9c9270138a6ca815bb0762011a12501e1240e206aa2b7b572",
       "executable": false
     },
     "plugins/postmq-claim/skills/claim/SKILL.md": {
@@ -32,11 +32,11 @@
       "executable": true
     },
     "plugins/postmq-claim/tools/postmq_claim.py": {
-      "sha256": "67c30832b28b001995d89884f767e2e0d4d8dab3871b704e0f6dfa0fc4c0ac68",
+      "sha256": "118ffd51ec73e24ab03adb745dc1e35ff283c682367426ac3458a17d10ff3edf",
       "executable": false
     },
     "plugins/postmq-session/.claude-plugin/plugin.json": {
-      "sha256": "2c425a2fc1539f1a228baf6372f232a222bcd2045f65099f94953e8460e79aa3",
+      "sha256": "eee54c5d6b7f1bf8190b4c6b1e38b47f5d2d5c47836da4b65cecf1bc387490a2",
       "executable": false
     },
     "plugins/postmq-session/hooks/hooks.json": {
@@ -44,27 +44,27 @@
       "executable": false
     },
     "plugins/postmq-session/hooks/postmq-session-start.sh": {
-      "sha256": "8b1bc4b29709e3cb5c8c143cab3179a6b54cd48bd42a73492f93cbe3f80f76ac",
+      "sha256": "1e828bc2038592698ce3a8efe12ee75c961b94166dc29057fc46e0afef551648",
       "executable": true
     },
     "plugins/postmq-session/hooks/postmq-usage-reporter.py": {
-      "sha256": "d824c270f560ceefbd2ff5548bc19405240dbbefc0c436a739c0394f65b60beb",
+      "sha256": "41efd181026acd78bdb212fc330e4b8a7a24bc3e9760cc6f28f9a9c6c2f73f8c",
       "executable": false
     },
     "plugins/postmq-session/postmq-kit.json": {
-      "sha256": "c312cea423a4654f437e63064e352f5efec2edad1b43161ea260548a35ed3e9e",
+      "sha256": "e7efcbbb4ac62b781cb274e5cb1fb67d0ed3bd36d4a73fa992b4e07dd13a93b1",
       "executable": false
     },
     "plugins/postmq-session/skills/end-session/SKILL.md": {
-      "sha256": "16c3574af3dbcb27e3de4db3dfcb939696d452e89619006022d64463e2b9bedc",
+      "sha256": "bf8f0b2a89be7b74509bbbbcb5866ba210483c22a2be66a947b83053ab127297",
       "executable": false
     },
     "plugins/postmq-session/skills/start-session/SKILL.md": {
-      "sha256": "7bbca5a67efbb0aa38bec2f880c6e87817c71b7eb776349a3e2a7d2b4c4b7b2a",
+      "sha256": "6db8e23f17c95bd44db04c08240531ea6ae0a8fba4a53b5c97ea636532969cac",
       "executable": false
     },
     "plugins/postmq-wake/.claude-plugin/plugin.json": {
-      "sha256": "467147b0baf21df47d49b372630ec8f7f55fb4aec3ccaec453de82870f65e2b5",
+      "sha256": "9cc99d420e3972cb7d12acdd7093632d4f8e12d41c8ef75a095031506491a526",
       "executable": false
     },
     "plugins/postmq-wake/hooks/hooks.json": {
@@ -72,15 +72,15 @@
       "executable": false
     },
     "plugins/postmq-wake/hooks/postmq-wake.py": {
-      "sha256": "e8757bb2b6b2f9857aae45567aa603046335eb50043ea4bcb6d8103be0f65720",
+      "sha256": "0080e67ffb94e3960a73dad554b08c19698710b471c04265980dc556598742c9",
       "executable": true
     },
     "plugins/postmq-wake/postmq-kit.json": {
-      "sha256": "3c26c412f4ec3000f0c390c66f4c45f25cc5fc51641236435e6c325637aa2d0d",
+      "sha256": "b77b865915a226cc6da06b862ac72ce56ebe4f3f0c2d9b8230026a7f9aaf226c",
       "executable": false
     },
     "plugins/postmq-wake/skills/wake/SKILL.md": {
-      "sha256": "8c14ad95f2ddaf57f6407d410e4f729e5002bf568e9c2864a101c822ec4004de",
+      "sha256": "b4bbd242d1fe97feae9f03e544f8b5efbccdadb24c28fe109a6f631f0c5045ad",
       "executable": false
     }
   }

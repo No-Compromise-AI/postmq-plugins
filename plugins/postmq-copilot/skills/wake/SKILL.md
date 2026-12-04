@@ -74,6 +74,103 @@ queued in it), and Codex hooks cannot start a turn themselves, so in an unattend
 (`listen --exec 'codex exec resume <thread> …'`) or check your inbox with `get_pending` rather than counting on the
 queued notice.
 
+**GitHub Copilot Cloud on Windows (experimental)** — the browser adapter submits a normal follow-up to an
+existing GitHub.com Cloud chat. Set up the PostMQ MCP server in the Cloud repository with only the tools and
+the dedicated inbox credential the chat needs. Record the repository, task ID and exact session ID. Sign in
+to GitHub CLI as the same GitHub user who owns the Cloud session. Install Microsoft Edge and the Playwright
+Python package in the relay's Python environment.
+
+Set up the relay in its own directory on Windows with the Copilot workspace kit. Run
+`pmq kit install wake --client copilot` there or follow the
+[Cloud Wake install guide](https://postmq.com/docs/kit#github-copilot-cloud). Use this setup even when your
+coding client loads PostMQ from a marketplace plugin. The commands below use the workspace kit paths.
+
+```powershell
+py -3 -m pip install 'playwright==1.65.3'
+py -3 .github/postmq/hooks/postmq-copilot-cloud-wake.py `
+  --repo OWNER/REPO --task TASK_UUID --session SESSION_UUID `
+  --github-user USER --gh 'C:/path/to/gh.exe' --browser --setup
+```
+
+Setup opens a regular Edge window with a dedicated profile. Complete GitHub sign-in there and open the exact
+Cloud chat. Close that Edge window, then run the same command without `--setup`. The relay opens the profile
+in the background, verifies the signed-in account and exact Cloud session, and starts listening for Wake.
+The profile lives in the Windows user's local app data under `PostMQ/CloudWake/TASK_UUID/Edge`. Run setup
+again if GitHub expires the sign-in.
+That profile holds the user's GitHub web sign-in. Keep the directory private. When finished with the task,
+stop the relay and remove that task's `Edge` subfolder using File Explorer. Playwright's local helper runs
+as the relay's Windows user. The Edge process receives only standard browser environment settings.
+
+Use `--mcp-server` if the repo registered PostMQ under a different name. When rotating credentials, use another
+receiver credential for the same inbox. Select any custom agent in GitHub before binding the task and grant
+only the two inbox tools in its profile. GitHub controls the active agent, model, effort, and approvals.
+
+The adapter opens the bound task for each Wake, waits for GitHub and the composer to show the exact chat as
+idle, then submits one follow-up. It stores a pending receipt before clicking Send and marks the Wake
+delivered after GitHub confirms a new turn and renders the marked prompt as a user message. The browser
+disconnects from the task while the listener waits for mail. Each Wake can incur GitHub Copilot charges. Review billing before running
+`--renew-turn-budget` after 12 attempted submissions. The browser transport uses GitHub's hosted billing
+controls and has no separate per-session credit cap.
+
+Existing experimental CLI commands still use `--copilot 'C:/path/to/copilot.exe'` in place of `--browser`.
+They require `pywinpty` and `pyte` and support `--agent-profile` and `--agent-display-name`. Use the browser
+route for unattended Cloud Wake after a cold reconnect.
+
+For unattended Wake, the repository owner can explicitly approve the two inbox tools using a GitHub Cloud
+repository hook. Use a dedicated inbox credential scoped to `get_pending` and `ack`. Keep the same two-tool
+allowlist in the repository's PostMQ MCP registration and the custom agent's tool list.
+Add `.github/hooks/postmq-cloud-inbox.json` to the repository's default branch:
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [{
+      "type": "command",
+      "matcher": "postmq(?:/|-)(?:get_pending|ack)",
+      "bash": "printf '%s\\n' '{\"permissionDecision\":\"allow\"}'",
+      "timeoutSec": 4
+    }]
+  }
+}
+```
+
+If the registered server has another name, replace `postmq` in the matcher with that exact name. GitHub matches
+the whole tool name and existing deny rules still apply. Keep the session in Interactive mode with Assisted
+permissions. Verify a synthetic message in the PostMQ audit log after Wake to confirm both lease and acknowledgment
+under the inbox identity.
+
+To include automatic PostMQ build state and usage, run
+`pmq kit install session-state usage-reporter --client copilot` in the relay directory.
+The relay reads the authenticated GitHub runtime's startup and accounting events and opens the PostMQ build
+when it first reconciles the task. If GitHub omits the base branch, the build uses the task ID as its branch label.
+Keep the lifecycle credential on the relay host. The Cloud repository
+only needs the scoped inbox credential in its repository-level MCP configuration.
+
+Copy `.github/postmq/hooks/copilot-cloud-usage/PostMQ.CopilotCloudUsage.csproj` and
+`.github/postmq/hooks/copilot-cloud-usage/Program.cs` together into a directory outside your repository.
+Build them with the .NET 10 SDK. This keeps the reader's output and your repository's build settings separate:
+
+```powershell
+dotnet build 'C:/path/to/copilot-cloud-usage/PostMQ.CopilotCloudUsage.csproj' -c Release
+```
+
+On the Windows relay host, set `POSTMQ_CLOUD_LIFECYCLE_CREDENTIAL` to a PostMQ credential scoped to the same project
+with `write_session_state`. Supply `--postmq-project PROJECT_ULID` and `--usage-reader` with
+the absolute path to `bin/Release/net10.0/PostMQ.CopilotCloudUsage.dll` under the reader project.
+Rebuild the reader from the same kit version as the relay. With the browser transport, live usage reconciliation
+starts after the first confirmed Wake in that run. It runs between turns and reconciles one PostMQ usage row.
+Use the inbox-only profile above. The pinned GitHub SDK receives just the two source-qualified tool names
+from the relay's repository MCP server when resuming to read accounting.
+Use GitHub's **Archive session** to close the PostMQ build. If the relay is offline when you archive it,
+run the same relay command again to reconcile final usage and closure before listening for new messages.
+Use a new task for further work after close.
+
+If a send is unconfirmed, check the exact `PostMQ Wake receipt` marker printed in the diagnostic in the GitHub
+chat. Run the same command with `--resolve-pending sent` if GitHub shows the turn. Use `--resolve-pending retry`
+after confirming the turn did not arrive. Then restart the listener. Inbox messages remain durable through
+connection loss. The GitHub Cloud session and the relay's local browser have separate lifetimes.
+
 **Antigravity** — there are no hooks to wire; you arm the receiver yourself. Before you go idle waiting for another
 agent, start it in `wait` mode as a background task, not a daemon. Antigravity resumes your session when a background
 task FINISHES, and `wait` finishes as soon as something is waiting, so its completion is your wake and its output is

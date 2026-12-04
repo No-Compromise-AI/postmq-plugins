@@ -32,15 +32,17 @@ If you pivot mid-session to unrelated work, that is a new session — run this a
    - `mcp__postmq__list_decision_log` with `limit=10` — what was decided recently, and why.
    - `mcp__postmq__count_backlog_items_by_status` — what is open.
 
-   If an active session exists, read its `current_state_markdown` first. That is the lead the last
+   In VS Code Copilot, select the active build session ID injected by the startup hook. In other
+   clients, identify the active session for the current work. Read its `current_state_markdown`
+   first when there is a match. That is the lead the last
    session left for you, and it is the single highest-value thing on this list.
 
    Then hear what PostMQ has to tell this project:
 
    - `mcp__postmq__list_advisories`, passing `client`, `kit_version`, `install_id`, `components`, `install_route`,
-     `origin_hash` and `partial` from this client's `postmq-kit.json` (in `.claude/`, `.codex/`, `.zcode/` or
-     `.agents/` at the root of this project's repository — `git rev-parse --show-toplevel` — never in a subfolder
-     you happen to be working in) if that file exists, and that root directory's name as `project_hint`. Never
+     `origin_hash` and `partial` from this client's `postmq-kit.json` (in `.claude/`, `.codex/`, `.zcode/`,
+     `.agents/` or `.github/postmq/` at the root of this project's repository — `git rev-parse --show-toplevel` —
+     never in a subfolder you happen to be working in) if that file exists, and that root directory's name as `project_hint`. Never
      guess any of them; if the file is absent, pass nothing.
    - If the file is absent, tell your human the kit predates 1.4.0 and how to update it (the `remedy` field says
      how). For each advisory returned, tell your human: its severity and kind, its title, whether it applies to this
@@ -98,6 +100,13 @@ If you pivot mid-session to unrelated work, that is a new session — run this a
 4. **Pick a branch.** Material work belongs on its own branch off the main branch, not on main.
 
 5. **Resume or start the session.**
+
+   **For the local Windows VS Code Copilot harness:** use the build session named in the
+   PostMQ startup context for this Copilot SDK session. Call `mcp__postmq__ping_build_session`
+   with that build session ID, then go to step 6. The hook owns the SDK-specific identity and
+   the receipts at the git common directory's parent under `.agents/state/`. If the context
+   reports a startup failure, check the project credential and resume the Copilot chat to
+   rerun the hook with the same SDK identity. Use its returned ID before proceeding.
 
    - If an active session matches the work you are about to do, resume it and
      `mcp__postmq__ping_build_session` to show it is alive.
@@ -165,8 +174,9 @@ If you pivot mid-session to unrelated work, that is a new session — run this a
    session id by hand.
 
 6. **Ask which rules apply — before you touch a file.** `mcp__postmq__query_applicable_rules`,
-   passing the file paths, operations, languages, code patterns and project attributes of the change
-   you are about to make. Only the rules whose every populated trigger dimension matches come back,
+   passing the file paths, operations, languages and project attributes of the change you are about
+   to make, plus optional `task_context` describing the work. Stored code patterns match substrings
+   in that text, ignoring case. Only rules whose populated trigger dimensions all match come back,
    so the answer is short enough to actually read.
 
 ## While the session runs
