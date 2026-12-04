@@ -26,7 +26,12 @@ MODES
               shapes; --shape picks one, and by default the command's name does. The agent finishes a turn before
               the next.
     rewake    Claude Code `Stop` hook with "asyncRewake": true. Waits while the session is idle and exits 2 when
-              mail arrives, which Claude Code documents as waking the session immediately.
+              mail arrives, which Claude Code documents as waking the session immediately. It arms in a terminal
+              session (a `claude --bg` background session and an agent-team teammate included) and in one the
+              desktop app or VS Code hosts. In a non-interactive session nobody attends (a `claude -p` run, an Agent
+              SDK host, or either started by another session) it exits 0 at once: Claude Code waits for an armed
+              waiter before such a session can exit. A waiter whose Claude Code process has gone leaves too. A
+              headless worker is woken by `feed` instead.
     human-turn  Claude Code `UserPromptSubmit` hook: a human spoke, so the wake budget starts again. Prints nothing.
     attach    A SessionStart hook: start a DETACHED `listen` for this session (with --notify / --exec, where `{session}`
               in --exec is replaced by the hook's session id) and return at once. Codex uses it to queue the wake into
@@ -112,7 +117,7 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = None
 
-VERSION = "1.7.3"
+VERSION = "1.7.4"
 DEFAULT_API_URL = "https://api.postmq.com"
 EVENTS_PATH = "/v1/messages/events"
 # The server sends a keep-alive every 20 s; a read that hears nothing for this long means the connection is dead.
@@ -132,6 +137,9 @@ WAKE_TURN_WINDOW_SECONDS = 120
 # Where a listener started by `attach` keeps its advisory state in its session's state file — a key of its own, so it
 # can never overwrite the told state `rewake` keeps for a session under the same id.
 LISTEN_STATE_KEY = "listen_advisories"
+# The entrypoints Claude Code gives a session that runs without a terminal and that nobody attends: a print run (it
+# turns an inherited "cli" into "sdk-cli" when it runs one), an Agent SDK host, a GitHub Action. See nobody_attends().
+UNATTENDED_ENTRYPOINTS = ("sdk-cli", "sdk-ts", "sdk-py", "claude-code-github-action")
 
 
 class FatalStreamError(Exception):
@@ -905,6 +913,60 @@ def read_hook_input() -> dict:
         return {}
 
 
+def nobody_attends() -> bool:
+    """True when the Claude Code session running this hook is a non-interactive one that nobody attends: a print run,
+    an Agent SDK host, or either of those started by another session. A wake has no one to reach there, and Claude Code
+    waits for an armed asyncRewake hook before such a session can exit (`claude -p` at the end of its turn, an SDK
+    session when its host closes stdin), so arming would hold it open for the hook's whole day.
+
+    Two things Claude Code puts in a hook's environment decide it (read from the 2.1.332 binary, and measured):
+      CLAUDE_CODE_SESSION_ATTENDED  "1" for a terminal session and for one the desktop app, VS Code or a remote surface
+                                    hosts. "0" for the rest: print runs and SDK hosts, but also two kinds of terminal
+                                    session, a `claude --bg` background session and an agent-team teammate in its own
+                                    pane. Worked out per process, so a child never inherits its parent's "1". Set by
+                                    2.1.296 and later; 2.1.215 does not set it.
+      CLAUDE_CODE_ENTRYPOINT        "cli" only in an interactive process: Claude Code turns an inherited "cli" into
+                                    "sdk-cli" when it runs a print run, and gives an SDK host sdk-ts or sdk-py. A child
+                                    started inside the desktop app or VS Code inherits that host's entrypoint instead
+                                    (measured: a `claude -p` started from a desktop session reports "claude-desktop").
+                                    A background session normally runs as "cli": `claude --bg` hands the job to the
+                                    daemon before it resolves its own entrypoint, and the daemon drops an inherited
+                                    desktop or VS Code one. A teammate pane started from a terminal lead runs as "cli".
+    The session kind that marks a background session is not passed to hooks (measured), so it cannot help here.
+
+    So: "1" arms. A print, SDK or Action entrypoint does not. "cli" arms, which keeps background sessions (where the
+    measured end-to-end wake ran) and teammates. Anything else with "0" (in practice a non-interactive child of a
+    hosted session, which inherits that host's entrypoint) does not arm. With no flag at all (an older Claude Code),
+    anything that is not a print, SDK or Action entrypoint arms, as it did before the receiver asked. A background
+    session whose daemon was started from inside a print run or an SDK host inherits that entrypoint and is not woken
+    (read from the binary, not measured)."""
+    attended = os.environ.get("CLAUDE_CODE_SESSION_ATTENDED", "").strip()
+    if attended == "1":
+        return False
+    entrypoint = os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").strip()
+    if entrypoint in UNATTENDED_ENTRYPOINTS:
+        return True
+    return attended == "0" and entrypoint != "cli"
+
+
+def _claude_code_pid():
+    """The Claude Code process that started this hook, from the CLAUDE_PID it exports to its hooks, or None."""
+    value = os.environ.get("CLAUDE_PID", "").strip()
+    return int(value) if value.isdigit() and int(value) > 1 else None
+
+
+def _process_gone(pid) -> bool:
+    if pid is None or os.name == "nt":
+        return False  # on Windows signal 0 is CTRL_C_EVENT: never send it
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False  # alive, owned by somebody else
+    return False
+
+
 # --------------------------------------------------------------------------------------------------- modes
 
 def cmd_status(args) -> int:
@@ -1210,6 +1272,26 @@ def feed_line(shape: str, prompt: str) -> str:
 
 def cmd_rewake(args) -> int:
     hook = read_hook_input()
+    if nobody_attends():
+        # Gone before it claims the session or opens the stream. A wake starts a turn for a person to see, and nobody is
+        # here to see it. Worse, Claude Code waits for an asyncRewake hook before such a session can exit, so a waiter
+        # armed in `claude -p` held the run open, its output unflushed and its MCP servers running, for the hook's whole
+        # day (kit wake 1.7.3 and earlier, measured 2026-12-03). Silent: an async hook's output has no turn to reach
+        # here.
+        return 0
+    # A waiter belongs to the Claude Code process that armed it. Once that is gone (killed, crashed, or a session the
+    # desktop app restarted) nothing is left to wake: measured 2026-12-04, SIGKILL a hung `claude -p` and its 1.7.2
+    # waiter kept its inbox stream open for the rest of its day, re-parented to init. Two signs, either enough: POSIX
+    # re-parents this process, and the CLAUDE_PID Claude Code exported stops answering. The second also covers a
+    # Claude Code that died before this line ran and a shell between the two that outlives it. Neither works on Windows,
+    # where the waiter still leaves at its deadline or when superseded.
+    armed_by, claude_pid = os.getppid(), _claude_code_pid()
+
+    def claude_code_gone() -> bool:
+        return os.getppid() != armed_by or _process_gone(claude_pid)
+
+    if claude_code_gone():
+        return 0
     session_id = str(hook.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID") or "default")
     budget = int(os.environ.get("POSTMQ_WAKE_BUDGET", "3"))
     _, owner_path = _session_paths(session_id)
@@ -1223,6 +1305,8 @@ def cmd_rewake(args) -> int:
         state = load_state(session_id)
 
     def superseded() -> bool:
+        if claude_code_gone():
+            return True  # orphaned: whatever it would wake has exited
         try:
             with open(owner_path, "r", encoding="utf-8") as owner:
                 return owner.read().strip() != me
