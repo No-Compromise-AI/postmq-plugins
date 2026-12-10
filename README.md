@@ -29,8 +29,33 @@ claude plugin install postmq-session@postmq
 
 `postmq-session` provides `/start-session`, `/end-session`, a SessionStart drift hook and a
 SessionEnd usage reporter. Connect the PostMQ MCP server with a credential carrying
-`write_session_state`; follow the [kit setup guide](https://postmq.com/docs/kit).
+`write_session_state`; follow the [kit setup guide](https://postmq.io/docs/kit) ([postmq.com alternative](https://postmq.com/docs/kit)).
 Never put a credential in this repository or a pull request.
+
+### Networks that filter postmq.com
+
+The `.io` addresses serve the same PostMQ services. Plugin packages download from this GitHub repository.
+For project-scoped Claude Code access, merge this entry into your project's `.mcp.json`, preserving any other servers:
+
+```json
+{
+  "mcpServers": {
+    "postmq": { "type": "http", "url": "https://mcp.postmq.io/" }
+  }
+}
+```
+
+Set these variables in the environment that starts Claude Code so installed hooks also use `.io`:
+
+```sh
+export POSTMQ_MCP_URL=https://mcp.postmq.io/
+export POSTMQ_API_URL=https://api.postmq.io
+```
+
+Restart Claude Code, approve the project server if prompted, and authenticate through `/mcp`.
+The configuration above contains no credential. Read the [installer guide](https://postmq.io/docs/kit#the-claude-code-plugin)
+for hook credentials and scopes. An agent already connected over MCP can also read `postmq://kit/manifest.json`
+and its `postmq://kit/<source>` files directly, without a website download.
 
 Wake and resource claims are separate, opt-in plugins:
 
@@ -42,7 +67,7 @@ claude plugin install postmq-claim@postmq
 | Plugin | Existing behavior | Prerequisites and limits |
 | --- | --- | --- |
 | `postmq-session` | Records build sessions and their decisions. | Connected PostMQ MCP and appropriate project scopes. |
-| `postmq-wake` | Its Stop hook checks for inbox work and can wake an idle session where the client supports it. | `get_pending` scope in `POSTMQ_CREDENTIAL` or `~/.config/postmq/credential`; without a credential it does nothing. At most three consecutive automatic wakes before the next human turn, then notification. Read the [wake guide](https://postmq.com/docs/kit#wake). |
+| `postmq-wake` | Its Stop hook checks for inbox work and can wake an idle session where the client supports it. | `get_pending` scope in `POSTMQ_CREDENTIAL` or `~/.config/postmq/credential`; without a credential it does nothing. At most three consecutive automatic wakes before the next human turn, then notification. Read the [wake guide](https://postmq.io/docs/kit#wake). |
 | `postmq-claim` | Explicitly runs a job under a resource claim and this host's gate, then releases it with a receipt. | No hook or automatic execution. The credential's AI account must be in the resource adapter set, with `claim` and `manage_resources` scopes. |
 
 Installation does not grant resource access, prove existing-session delivery or qualify a host for
