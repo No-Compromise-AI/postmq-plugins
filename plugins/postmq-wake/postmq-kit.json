@@ -1,9 +1,9 @@
 {
-  "kit_version": "1.16.21",
+  "kit_version": "1.16.22",
   "client": "claude-code",
   "plugin": "postmq-wake",
   "marketplace": "postmq",
   "components": {
-    "wake": "1.7.17"
+    "wake": "1.7.18"
   }
 }

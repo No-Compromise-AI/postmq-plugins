@@ -86,7 +86,7 @@ Python package in the relay's Python environment.
 
 Set up the relay in its own directory on Windows with the Copilot workspace kit. Run
 `pmq kit install wake --client copilot` there or follow the
-[Cloud Wake install guide](https://postmq.com/docs/kit#github-copilot-cloud). Use this setup even when your
+[Cloud Wake install guide](https://postmq.io/docs/kit#github-copilot-cloud). Use this setup even when your
 coding client loads PostMQ from a marketplace plugin. The commands below use the workspace kit paths.
 
 ```powershell
@@ -136,7 +136,7 @@ proves which process holds its key. The relay must verify the exact native recei
 the broker before inbox tools can run. Use the normal GitHub approval settings.
 
 For an authorized shared GitHub Copilot Business Automation run, use the
-[revision-pinned Automation setup](https://postmq.com/docs/kit#revision-pinned-github-automation).
+[revision-pinned Automation setup](https://postmq.io/docs/kit#revision-pinned-github-automation).
 The trusted verifier checks the approved revision and exact native pairing call before the first lease.
 The verifier holds the credentials and records GitHub's final credit usage for the bound job.
 For shared accounting, the operator can bind an existing PostMQ build via `automation.usageBuildSession`
@@ -298,7 +298,7 @@ desktop: a notification goes to stderr, or to `notifications.log` in the receive
 For an operator-managed SDK session, copy the installed `.github/postmq/hooks/postmq-copilot-sdk-wake.mjs`
 and `.github/postmq/hooks/postmq-wake.py` into a trusted worker directory outside the checkout. The operator
 sets up the repository MCP declaration and scoped receiver credential through the
-[persistent worker setup](https://postmq.com/docs/kit/#copilot-sdk-on-a-persistent-worker). Check the registered session
+[persistent worker setup](https://postmq.io/docs/kit/#copilot-sdk-on-a-persistent-worker). Check the registered session
 and its PostMQ tools with `node /path/to/worker-kit/postmq-copilot-sdk-wake.mjs /path/to/binding.json --check`, then supervise it
 with the existing Wake feed.
 
