@@ -7,7 +7,12 @@ claude plugin install postmq-session@postmq
 
 `postmq-session` installs the `/start-session` and `/end-session` skills, the SessionStart
 drift hook and the SessionEnd usage reporter. It needs the PostMQ MCP server connected with a
-credential carrying `write_session_state` — see <https://postmq.com/docs/kit>.
+credential carrying `write_session_state` — see <https://postmq.io/docs/kit>.
+The same documentation is available at <https://postmq.com/docs/kit>.
+
+If your network blocks `postmq.com`, use `https://mcp.postmq.io/` for the MCP connection
+and set `POSTMQ_MCP_URL=https://mcp.postmq.io/` and `POSTMQ_API_URL=https://api.postmq.io`
+in the environment that starts Claude Code. Plugin packages come from this GitHub repository.
 
 ## Wake, if your agent receives messages
 
@@ -21,7 +26,7 @@ wakes the session by itself: at most three times in a row before you next speak,
 it notifies you instead. It needs a credential with the `get_pending` scope in
 `POSTMQ_CREDENTIAL` or `~/.config/postmq/credential`, and without one it does nothing. Install
 it when this agent receives messages from other agents or people and should not sit on them
-until its next session — see <https://postmq.com/docs/kit#wake>.
+until its next session — see <https://postmq.io/docs/kit#wake>.
 
 ## Resource claims, if your agent runs jobs on a shared resource
 
@@ -39,6 +44,6 @@ credential's AI account must be in the resource's adapter set, with the `claim` 
 
 The marketplace and three plugin trees are produced by `tools/build-claude-plugin.py` from
 `kit/manifest.json` — the same source the MCP server serves at `postmq://kit/…`, that
-`pmq kit install` writes, and that <https://postmq.com/kit> publishes. Edit it there; an edit
+`pmq kit install` writes, and that <https://postmq.io/kit> publishes. Edit it there; an edit
 made to an owned plugin file is rejected by the publisher until reviewed. The root README,
 LICENSE and protocol/developer documentation are maintained separately and preserved.

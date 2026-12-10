@@ -87,8 +87,8 @@ If you pivot mid-session to unrelated work, that is a new session — run this a
    The block's `== PostMQ kit ==` section names the kit versions installed in this project. The
    PostMQ server names the current ones in the instructions it sends when it connects — where your
    client shows you those (Claude Code and Antigravity do; Codex and ZCode do not), compare against
-   them. Otherwise read <https://postmq.com/kit/manifest.json> if you can, and if you cannot, say in
-   one line that you could not check rather than calling the kit current. If an installed component
+   them. Otherwise read <https://postmq.io/kit/manifest.json> (also available at
+   <https://postmq.com/kit/manifest.json>) if you can, and if you cannot, say in one line that you could not check rather than calling the kit current. If an installed component
    is older, or the installed version is unknown, **tell the user** that this project's PostMQ kit is
    out of date and offer to update it — then carry on with the session. Updating is the user's call,
    not yours: it rewrites files in their project, and some of those files may hold their own edits.

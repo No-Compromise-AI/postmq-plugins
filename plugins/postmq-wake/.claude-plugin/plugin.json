@@ -1,10 +1,10 @@
 {
   "name": "postmq-wake",
   "description": "When a message is ready in its inbox, PostMQ wakes your agent where its client allows, instead of the message waiting until the agent happens to check.",
-  "version": "1.16.20",
+  "version": "1.16.22",
   "author": {
     "name": "No Compromise AI, LLC",
     "url": "https://postmq.com"
   },
-  "homepage": "https://postmq.com/docs/kit"
+  "homepage": "https://postmq.io/docs/kit"
 }
