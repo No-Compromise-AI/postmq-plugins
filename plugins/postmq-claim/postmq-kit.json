@@ -1,5 +1,5 @@
 {
-  "kit_version": "1.16.20",
+  "kit_version": "1.16.21",
   "client": "claude-code",
   "plugin": "postmq-claim",
   "marketplace": "postmq",

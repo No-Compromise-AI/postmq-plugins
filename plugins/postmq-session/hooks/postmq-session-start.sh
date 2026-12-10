@@ -146,8 +146,8 @@ else
   say "  installed: unknown — no postmq-kit.json beside the kit's scripts, so nothing records which"
   say "  version this is. Install the kit again to record one."
 fi
-say "  current versions: https://postmq.com/kit/manifest.json — and an agent connected to PostMQ is told"
-say "  them when it connects. If any installed one is older, the kit here is out of date."
+say "  current versions: https://postmq.io/kit/manifest.json (also https://postmq.com/kit/manifest.json)"
+say "  An agent connected to PostMQ is told them too. An older installed version is out of date."
 
 # ---- the installation an advisory read names (advisories design §7.5) -----------------------------
 #

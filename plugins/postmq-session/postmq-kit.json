@@ -1,10 +1,10 @@
 {
-  "kit_version": "1.16.20",
+  "kit_version": "1.16.21",
   "client": "claude-code",
   "plugin": "postmq-session",
   "marketplace": "postmq",
   "components": {
-    "session-state": "1.9.2",
+    "session-state": "1.9.3",
     "usage-reporter": "1.6.0"
   }
 }
