@@ -86,7 +86,8 @@ stamp_components() {
 
 # Dotted integers as the server accepts them: one to four parts, each a number it can hold.
 valid_version() {
-  printf '%s' "$1" | grep -Eq '^[0-9]{1,9}(\.[0-9]{1,9}){0,3}$'
+  local shape='^[0-9]{1,9}(\.[0-9]{1,9}){0,3}$'
+  [[ "$1" =~ $shape ]]
 }
 
 # Which kit this is, read from the install stamp one directory above this script. The directory
@@ -241,7 +242,10 @@ set_json_string() {
   if [ "$count" -gt 1 ]; then
     return 1
   elif [ "$count" -eq 1 ]; then
-    printf '%s' "$text" | grep -Eq '"'"$1"'"[[:space:]]*:[[:space:]]*("[^"\\]*"|null)' 2>/dev/null || return 1
+    # Counted, never `grep -q`: that exits at the match while bash is still writing the lines after it, and pipefail
+    # turns the broken pipe into "not found", so a copied stamp kept the other project's id. Not a here-string either:
+    # bash 3.2 writes one to a temporary file, and a sandboxed client may have nowhere to put it.
+    [ "$(printf '%s' "$text" | grep -Ec '"'"$1"'"[[:space:]]*:[[:space:]]*("[^"\\]*"|null)' 2>/dev/null)" -ge 1 ] 2>/dev/null || return 1
     printf '%s\n' "$text" \
       | sed -e 's/\("'"$1"'"[[:space:]]*:[[:space:]]*\)"[^"\\]*"/\1"'"$2"'"/' \
             -e 's/\("'"$1"'"[[:space:]]*:[[:space:]]*\)null/\1"'"$2"'"/'
@@ -595,6 +599,19 @@ else
   fi
 fi
 
+# Whether a deadline of $1 tenths of a second is over, for a wait that started when SECONDS read $2
+# and has slept $3 times for a tenth of a second since. Either answer is enough:
+#   - the sleeps add up to the deadline, which is exact on an idle machine;
+#   - the clock says so. On a busy machine each turn of the loop takes longer than its sleep, and
+#     with only the sleeps counted, a 3-second deadline took the whole script 7.2 seconds.
+# SECONDS counts whole seconds, so a difference of N proves only that more than N-1 have passed: hence
+# the extra one. It ends a wait about a second late at worst, or two when the deadline is not whole
+# seconds. It follows the system clock: set forward during the wait, that ends it early; set back, it
+# leaves only the sleeps. It is the one clock bash 3.2 can read without starting a process.
+deadline_over() {
+  [ "$3" -ge "$1" ] || [ "$((SECONDS - $2))" -ge "$((($1 + 9) / 10 + 1))" ]
+}
+
 # Stops a background job at its deadline: TERM first, and KILL if it is still there half a second
 # later, because a bare `wait` after a TERM the process ignores blocks for as long as it likes, which
 # is the wait the deadline exists to stop. (Found by Codex.) Run inside a group whose stderr is
@@ -618,12 +635,12 @@ advisory_finished=1
 gh_finished=1
 gh_status=1
 wait_for_jobs() {
-  local waited=0 running
+  local waited=0 started=$SECONDS running
   {
     while :; do
       running=0
       if [ -n "$advisory_pid" ] && kill -0 "$advisory_pid"; then
-        if [ "$waited" -ge "$ADVISORY_DEADLINE_TENTHS" ]; then
+        if deadline_over "$ADVISORY_DEADLINE_TENTHS" "$started" "$waited"; then
           stop_job "$advisory_pid"
           advisory_finished=0
           # The job escalates to KILL on its own curl; if the job was itself killed first, its curl is
@@ -638,7 +655,7 @@ wait_for_jobs() {
         fi
       fi
       if [ -n "${gh_pid:-}" ] && kill -0 "$gh_pid"; then
-        if [ "$waited" -ge "$PR_LIST_DEADLINE_TENTHS" ]; then
+        if deadline_over "$PR_LIST_DEADLINE_TENTHS" "$started" "$waited"; then
           stop_job "$gh_pid"
           gh_finished=0
         else
