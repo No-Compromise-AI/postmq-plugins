@@ -116,24 +116,29 @@ Wake stays pending when the relay cannot confirm both display labels. Use the na
 confirm the effective model and effort after the turn.
 
 For a task-paired inbox, the operator starts the verifier on the trusted Windows relay host and keeps the
-mailbox credential there. Use the configuration from the install guide:
+mailbox credential there. Use the configuration from the
+[install guide](https://postmq.io/docs/kit#register-a-task-paired-inbox):
 
 ```powershell
 node .github/postmq/hooks/postmq-copilot-cloud-verifier.mjs VERIFIER_CONFIG.json
 ```
 
 Generate the Cloud repository MCP configuration from `.github/postmq/hooks/postmq-copilot-cloud-mcp.mjs`
-using the PowerShell example in the install guide. It uses the public verifier HTTPS origin and run ID
+using the PowerShell example in the
+[install guide](https://postmq.io/docs/kit#register-a-task-paired-inbox). It uses the public verifier HTTPS origin and run ID
 and registers `pairing_probe`, `get_pending`, and `ack` under `postmqcloud` by default. In the opt-in reply
 configuration, the paired task can also use `send` to reply to the sender of its live lease. If the task
 gets an unconfirmed result, it must replay the same reply arguments before acknowledging the message.
 Add `--mcp-server postmqcloud --pairing-config ABSOLUTE_PAIRING_CONFIG_PATH` to the relay arguments. The
 relay verifies a native pairing receipt in the exact Cloud runtime before submitting the inbox turn.
 
-For an attached existing session, the install guide also describes an opt-in read-only native
+For an attached existing session, the
+[install guide](https://postmq.io/docs/kit#register-a-task-paired-inbox) also describes an opt-in read-only native
 worker observation. Configure it on the verifier, repo MCP entry and relay together. The observation
 proves which process holds its key. The relay must verify the exact native receipt and attach through
-the broker before inbox tools can run. Use the normal GitHub approval settings.
+the broker before inbox tools can run; set that up as in
+[Broker attachment for a reserved Cloud conversation](#broker-attachment-for-a-reserved-cloud-conversation).
+Use the normal GitHub approval settings.
 
 For an authorized shared GitHub Copilot Business Automation run, use the
 [revision-pinned Automation setup](https://postmq.io/docs/kit#revision-pinned-github-automation).
@@ -141,6 +146,17 @@ The trusted verifier checks the approved revision and exact native pairing call 
 The verifier holds the credentials and records GitHub's final credit usage for the bound job.
 For shared accounting, the operator can bind an existing PostMQ build via `automation.usageBuildSession`
 and provide a separate project-scoped `POSTMQ_COPILOT_USAGE_CREDENTIAL` on the verifier host.
+
+For a broker-managed one-job deployment, the relay operator runs
+`.github/postmq/hooks/postmq-copilot-automation-launch.mjs` on the trusted relay with private settings.
+Use `stage-readiness` to confirm the pinned Automation profile and `dispatch` with the owner's exact
+approval and capacity claim. As its last setup step, the first GitHub Actions job runs the pinned checkout's
+`.github/postmq/hooks/postmq-copilot-automation-job-proof.mjs` with job-level `id-token: write` and
+the relay's approved HTTPS proof endpoint. Map the repository's Copilot Agents secret into that step as
+`POSTMQ_COPILOT_AUTOMATION_RENDEZVOUS_HANDLE`. The relay can receive the assertion before GitHub starts
+the session. The first lease still requires the exact active job, verified assertion, and native MCP proof.
+The hosted agent uses only the repository's authorized PostMQ tools and leaves setup and dispatch to the
+relay operator and the workflow.
 
 The adapter opens the bound task for each Wake, waits for GitHub and the composer to show the exact chat as
 idle, then submits the inbox follow-up. The paired route first submits a separate pairing turn. The relay stores
@@ -193,39 +209,6 @@ Build them with the .NET 10 SDK. This keeps the reader's output and your reposit
 dotnet build 'C:/path/to/copilot-cloud-usage/PostMQ.CopilotCloudUsage.csproj' -c Release
 ```
 
-
-### Broker attachment for a reserved Cloud conversation
-
-The enrolled relay may use a canonical PostMQ Cloud reservation when the
-broker has approved its installation's DPoP key. In the verifier configuration,
-set attachment to an object containing conversationId, mailboxCredentialId,
-ownerId, repositoryId, userId, sessionId (the REST chat), and desiredRevision.
-Use the exact identifiers printed by the read-only registration inspection and
-returned by PostMQ setup. The existing runtime field still names the SDK
-session. Set brokerAttachment to true in the Python pairing configuration and
-start Wake with --expected-conversation-key for that same reservation.
-
-Set POSTMQ_CLOUD_INSTALLATION_CREDENTIALS to the absolute path to the local
-installation consent file. It holds issuer (https://app.postmq.com), resource
-(https://mcp.postmq.com), clientId, the enrolled P-256 private JWK as key, and
-the installation refreshToken. Create it through the installation consent
-flow with attach_agent_runtime and enable_copilot_cloud_mailbox consent. Restrict
-access to the file and its containing directory to the verifier operator. Keep it outside
-the repository, along with the mailbox credential and pairing control token.
-The verifier rotates the refresh token locally and keeps ambiguous refreshes
-pending. Reauthorize the same approved installation after an ambiguous refresh.
-If a crash leaves the credential file's lock behind, confirm the old verifier
-is stopped before clearing the adjacent .lock file. Preserve the credential
-file's pending state until reauthorization completes. The inbox remains queued
-during recovery. Each Wake obtains a fresh receipt and a permit valid for up to
-30 minutes. A later turn requires another pairing when the permit expires.
-
-The verifier checks the same GitHub conversation on both sides of the SDK
-read. It activates the worker key only after the broker accepts that receipt.
-Keep the repo-level MCP config limited to the worker endpoint and public run
-identifier, as with the paired relay. For accounting, use the established
-separate lifecycle reporter credential and pin its usage reader to the same
-SDK session.
 On the Windows relay host, set `POSTMQ_CLOUD_LIFECYCLE_CREDENTIAL` to a PostMQ credential scoped to the same project
 with `write_session_state`. Supply `--postmq-project PROJECT_ULID` and `--usage-reader` with
 the absolute path to `bin/Release/net10.0/PostMQ.CopilotCloudUsage.dll` under the reader project.
@@ -293,12 +276,48 @@ wherever the redirect points. Neither message shows the credential.
 On Windows, run one listener per machine (the receiver's locks are POSIX-only), and `--notify` cannot reach the
 desktop: a notification goes to stderr, or to `notifications.log` in the receiver's state directory.
 
+### Broker attachment for a reserved Cloud conversation
+
+This extends the task-paired GitHub Copilot Cloud relay and verifier set up under
+[How you are woken, by client](#how-you-are-woken-by-client).
+
+The enrolled relay may use a canonical PostMQ Cloud reservation when the
+broker has approved its installation's DPoP key. In the verifier configuration,
+set attachment to an object containing conversationId, mailboxCredentialId,
+ownerId, repositoryId, userId, sessionId (the REST chat), and desiredRevision.
+Use the exact identifiers printed by the read-only registration inspection and
+returned by PostMQ setup. The existing runtime field still names the SDK
+session. Set brokerAttachment to true in the Python pairing configuration and
+start Wake with --expected-conversation-key for that same reservation.
+
+Set POSTMQ_CLOUD_INSTALLATION_CREDENTIALS to the absolute path to the local
+installation consent file. It holds issuer (https://app.postmq.com), resource
+(https://mcp.postmq.com), clientId, the enrolled P-256 private JWK as key, and
+the installation refreshToken. Create it through the installation consent
+flow with attach_agent_runtime and enable_copilot_cloud_mailbox consent. Restrict
+access to the file and its containing directory to the verifier operator. Keep it outside
+the repository, along with the mailbox credential and pairing control token.
+The verifier rotates the refresh token locally and keeps ambiguous refreshes
+pending. Reauthorize the same approved installation after an ambiguous refresh.
+If a crash leaves the credential file's lock behind, confirm the old verifier
+is stopped before clearing the adjacent .lock file. Preserve the credential
+file's pending state until reauthorization completes. The inbox remains queued
+during recovery. Each Wake obtains a fresh receipt and a permit valid for up to
+30 minutes. A later turn requires another pairing when the permit expires.
+
+The verifier checks the same GitHub conversation on both sides of the SDK
+read. It activates the worker key only after the broker accepts that receipt.
+Keep the repo-level MCP config limited to the worker endpoint and public run
+identifier, as with the paired relay. For accounting, use the separate lifecycle
+reporter credential and usage reader from those Copilot Cloud steps, and pin that
+reader to the same SDK session.
+
 ### Persistent Copilot SDK worker
 
 For an operator-managed SDK session, copy the installed `.github/postmq/hooks/postmq-copilot-sdk-wake.mjs`
 and `.github/postmq/hooks/postmq-wake.py` into a trusted worker directory outside the checkout. The operator
 sets up the repository MCP declaration and scoped receiver credential through the
-[persistent worker setup](https://postmq.io/docs/kit/#copilot-sdk-on-a-persistent-worker). Check the registered session
+[persistent worker setup](https://postmq.io/docs/kit#copilot-sdk-on-a-persistent-worker). Check the registered session
 and its PostMQ tools with `node /path/to/worker-kit/postmq-copilot-sdk-wake.mjs /path/to/binding.json --check`, then supervise it
 with the existing Wake feed.
 

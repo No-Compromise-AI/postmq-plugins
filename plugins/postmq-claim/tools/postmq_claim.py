@@ -219,7 +219,7 @@ if WINDOWS:  # pragma: no cover - exercised natively on Windows (tools/tests/pos
     import winreg
     from ctypes import wintypes
 
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 DEFAULT_API_URL = "https://api.postmq.com"
 PROVIDER = "generic"
 ADVISORY = {"ownership": "advisory", "descendant_supervision": "advisory", "memory_accounting": "advisory",
@@ -676,7 +676,7 @@ class Api:
         self.base = api_url()
         self.token = credential()
 
-    def request(self, method, path, body=None, idempotency_key=None):
+    def request(self, method, path, body=None, idempotency_key=None, prefer=None):
         data = None if body is None else json.dumps(body).encode("utf-8")
         request = urllib.request.Request(self.base + path, data=data, method=method, headers={
             "Authorization": "Bearer " + self.token,
@@ -687,6 +687,8 @@ class Api:
             request.add_header("Content-Type", "application/json")
         if idempotency_key:
             request.add_header("Idempotency-Key", idempotency_key)
+        if prefer:
+            request.add_header("Prefer", prefer)
         try:
             with _open(request, REQUEST_TIMEOUT_SECONDS) as response:
                 raw = response.read()
@@ -733,7 +735,7 @@ class Api:
             raise Transient(f"HTTP {status} with a body that is not a JSON object")
         return status, parsed
 
-    def call(self, method, path, body=None, idempotency_key=None, budget=120.0, stop=None):
+    def call(self, method, path, body=None, idempotency_key=None, budget=120.0, stop=None, prefer=None):
         """`request`, retrying a Transient for up to `budget` seconds — after exactly Retry-After when the server sent
         one, otherwise after a fixed few seconds. Only safe for calls whose replay is harmless; each caller says why.
         `stop` is a main-thread interruption check. Reads and unsent requests may stop immediately; an attempted
@@ -756,7 +758,9 @@ class Api:
             observe_stop()
             try:
                 attempted = True
-                return self.request(method, path, body, idempotency_key)
+                # Only when set: an Api subclass or a caller's own `api` written for 1.4.1 keeps its four-argument request.
+                return (self.request(method, path, body, idempotency_key, prefer) if prefer
+                        else self.request(method, path, body, idempotency_key))
             except Transient as error:
                 observe_stop()
                 wait = error.retry_after if error.retry_after is not None else TRANSPORT_RETRY_SECONDS
@@ -3722,10 +3726,22 @@ def serve(provider, registration, *, interval=SERVE_INTERVAL_SECONDS, api=None, 
             bounded.spent.add("declare")
         mine = []
         try:
-            _, updated = api.call("PATCH", f"/v1/resources/{resource_id}", {"telemetry": telemetry, "health": health},
-                                  budget=30, **options)
+            # 1.4.2 (#1851): ask for the short reply. A coordinator that knows it answers an unchanged report with only
+            # stored_availability, health and reconciling_slots, skipping the projection that was about half of an idle
+            # report's database cost; one that does not ignores the preference and sends the full resource. Only the
+            # coordinator's own reconciling/quarantined values matter here, and those outrank anything inherited, so the
+            # stored value answers the same question the effective one does.
+            try:
+                _, updated = api.call("PATCH", f"/v1/resources/{resource_id}", {"telemetry": telemetry, "health": health},
+                                      budget=30, prefer="return=minimal", **options)
+            except TypeError as error:
+                # A caller's own `api` written for 1.4.1 takes no `prefer`: it gets the full reply, as before.
+                if "prefer" not in str(error):
+                    raise
+                _, updated = api.call("PATCH", f"/v1/resources/{resource_id}", {"telemetry": telemetry, "health": health},
+                                      budget=30, **options)
             row = updated.get("resource") or {}
-            availability = row.get("availability")
+            availability = row.get("availability") or row.get("stored_availability")
             if row.get("reconciling_slots"):
                 # §17.3: on a shared resource a slot this host launched can be reconciling while the summary reads
                 # `held` — kit 1.3's loop never looked then, and the slots piled up toward the occupying cap.
