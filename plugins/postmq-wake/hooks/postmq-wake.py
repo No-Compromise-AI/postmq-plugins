@@ -32,7 +32,8 @@ MODES
               SDK host, or either started by another session) it exits 0 at once: Claude Code waits for an armed
               waiter before such a session can exit. A waiter whose Claude Code process has gone leaves too. A
               headless worker is woken by `feed` instead.
-    human-turn  Claude Code `UserPromptSubmit` hook: a human spoke, so the wake budget starts again. Prints nothing.
+    human-turn  Claude Code `UserPromptSubmit` hook: a human spoke, so the wake budget starts again. Prints nothing,
+              except once when this session cannot be woken (ONE STREAM PER MACHINE below).
     attach    A SessionStart hook: start a DETACHED `listen` for this session (with --notify / --exec, where `{session}`
               in --exec is replaced by the hook's session id) and return at once. Codex uses it to queue the wake into
               the session's own thread: --exec 'codex queue --thread {session} --message "$POSTMQ_WAKE_PROMPT"'. In
@@ -41,6 +42,22 @@ MODES
               it early). Measured live 2026-10-26, issue #1385.
     detach    A SessionEnd hook: stop the listener `attach` started for this session.
     status    Print the inbox as it stands and exit.
+
+ONE STREAM PER MACHINE
+    The server lets one credential hold a few event streams at once (four on PostMQ's hosted service). So the receivers
+    on one machine that use the same credential and deployment share one: the first holds it and writes each event to a
+    file in the state directory that only you can read, and the others read it there about once a second. When the holder
+    leaves, another takes over. Every mode shares it except `status`, which asks the server itself.
+    A MESSAGE WAKES ONE SESSION, because only one can lease it: the one that finished a turn most recently. One that is in
+    a turn again comes after those that are idle. If the message is still waiting POSTMQ_WAKE_HANDOVER_SECONDS later
+    (default 120), the next one is woken, and so on. That covers
+    `rewake`, `wait` and the listeners `attach` starts (a Codex session counts from when it started, because the receiver
+    is not told when a Codex turn ends). A critical advisory wakes one session too. `feed`, and a `listen` you start
+    yourself, still hear every wake.
+    When the server has no place for this machine's stream (other machines hold them all, or receivers from before kit
+    wake 1.9.0, which each hold their own), nothing here can be woken. `human-turn` then says so once with the session's
+    next prompt, and you get one desktop notification a day for the machine.
+    Without POSIX locks (Windows) nothing is shared: each receiver holds its own stream and wakes its own session.
 
 WAKE BUDGET
     Two agents that wake each other can talk forever on your tokens. `rewake` wakes the session at most
@@ -80,11 +97,14 @@ ENV
     POSTMQ_CREDENTIAL_FILE  or a file holding one (default ~/.config/postmq/credential, if it exists). Either way,
                             surrounding whitespace is trimmed and a value that still holds a character a credential
                             never contains (a line break, a space) is refused
-    POSTMQ_API_URL          REST base; default https://api.postmq.com. It must be https:// (plain http:// only to this
-                            machine), and it must not redirect: a 3xx is refused rather than followed, because
-                            following it re-sends the credential
+    POSTMQ_API_URL          REST base; otherwise the `api_url` the install stamp (postmq-kit.json, one directory above
+                            this script) records. There is no default address: with neither, nothing is sent. It must
+                            be https:// (plain http:// only to this machine) with no user name, query or fragment, and
+                            it must not redirect: a 3xx is refused rather than followed, because following it re-sends
+                            the credential
     POSTMQ_WAKE_BUDGET, POSTMQ_WAKE_BUDGET_PER_HOUR, POSTMQ_WAKE_STATE_DIR (default ~/.local/state/postmq-wake)
     POSTMQ_WAKE_ADVISORY_FLOOR_SECONDS   the least time between two critical-advisory wakes (default 3600)
+    POSTMQ_WAKE_HANDOVER_SECONDS   how long a message may wait after a wake before the next session is woken (default 120)
     POSTMQ_WAKE_NOTIFIER=stderr   write notifications to stderr instead of the desktop (headless machines, tests)
 
 Standard library only, Python 3.8+ (`python` rather than `python3` on Windows). Desktop notifications on macOS
@@ -93,6 +113,7 @@ notifications.log in the state directory when an agent may be reading this proce
 """
 
 import argparse
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -103,6 +124,7 @@ import random
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -112,17 +134,41 @@ import urllib.parse
 import urllib.request
 
 try:
-    import fcntl  # POSIX. On Windows the session and listener locks are no-ops: run one listener per machine there
-    # (`wait`, the mode ZCode uses on Windows, needs neither).
+    import fcntl  # POSIX. On Windows the session and listener locks are no-ops and no stream is shared: run one listener
+    # per machine there (`wait`, the mode ZCode uses on Windows, needs neither).
 except ImportError:  # pragma: no cover
     fcntl = None
 
-VERSION = "1.7.26"
-DEFAULT_API_URL = "https://api.postmq.com"
+VERSION = "1.9.0"
 EVENTS_PATH = "/v1/messages/events"
 # The server sends a keep-alive every 20 s; a read that hears nothing for this long means the connection is dead.
 READ_TIMEOUT_SECONDS = 75
 MAX_BACKOFF_SECONDS = 60
+# How the server says that a credential holds as many streams as it may. Its error code is the one every rate limit has,
+# so the text is what tells the two apart (MessageEventsEndpointTests holds the API to it).
+STREAM_LIMIT_TEXT = "maximum number of open event streams"
+# The first refusals for that limit are tried again this soon, whatever the server asks, and nobody is told yet: the place
+# may be the one of the stream this one replaces, because the holder changes at the end of a turn and the server can learn
+# late that the old connection is gone. After them the refusal is taken at its word and the wait is the server's.
+# Together longer than two of the server's keep-alives (20 s each), which is how it learns that behind some proxies.
+STREAM_LIMIT_EARLY_RETRIES = (5, 10, 20, 30)
+# A prompt this close before a session's waiter was armed started a new turn, not the one whose end armed the waiter: the
+# two hooks start together, and no turn is this short.
+PROMPT_WITH_STOP_SECONDS = 2
+# How often a receiver that is not holding the stream looks for something new.
+SHARED_POLL_SECONDS = 1.0
+# How many looks in a row without a sign of life from the holder before another takes its place. Longer than the holder
+# can be silent while it works: a connection attempt and a read may each take READ_TIMEOUT_SECONDS. Looks and not
+# seconds, so that a machine that slept does not count the night.
+UNSEAT_AFTER_POLLS = 180
+# How long each session that comes first gets to take a wake before the next one stops waiting for it.
+PASS_OVER_SECONDS = 5
+# A stream that has been down is said to be so when it starts and then this often.
+OUTAGE_LOG_SECONDS = 3600
+# A receiver that could not share its stream (a full disk) keeps it this long, then tries again to share one.
+UNSHARED_SECONDS = 600
+# The human is told that nothing here can be woken at most this often.
+REFUSED_NOTICE_SECONDS = 24 * 3600
 SUBJECT_LIMIT = 120
 
 EXIT_WAKE = 0
@@ -132,6 +178,8 @@ EXIT_CONFIG = 3
 
 CLIENTS = ("claude-code", "codex", "zcode", "antigravity", "copilot")
 ADVISORY_PREFIX = "PostMQ advisories: "
+# Marks an advisory count, read from the shared stream, that the server made for another client or kit version.
+ANOTHER_AUDIENCE = "counted_for_another_audience"
 # How long after a wake the turn it started may arrive and still be recognised as that turn, not a human's.
 WAKE_TURN_WINDOW_SECONDS = 120
 # Where a listener started by `attach` keeps its advisory state in its session's state file — a key of its own, so it
@@ -152,6 +200,38 @@ class FatalStreamError(Exception):
 _SECRET = None  # the credential once credential() has accepted it, so log() can redact it
 
 
+def _credential_file_text(path):
+    """The credential file's text, stripped; "" when nothing is there; None when something is there that cannot be read
+    as one — not a regular file, unreadable, or past 64 KiB, which no credential comes near (reviews AA-02, R26-02). A
+    regular file only, opened without blocking: a pipe with no writer would stall the open, a device the read. Bytes
+    that are not UTF-8 are kept as U+FFFD, so the format check names them. The session-start script reads only a
+    regular file too."""
+    try:
+        # Binary on Windows, where text mode ends a read at a Ctrl-Z and the file would read as empty (review AC-03).
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError:
+        return ""
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks, size = [], 0
+        while size <= 65536:
+            chunk = os.read(fd, 65537 - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if size > 65536:
+        return None
+    return b"".join(chunks).decode("utf-8", "replace").strip()
+
+
 def credential() -> str:
     """The credential, checked before it goes near a header. http.client refuses a header value holding a line break
     and raises an error whose message is the WHOLE value, so an unchecked second line in the credential file would
@@ -162,11 +242,10 @@ def credential() -> str:
     value = os.environ.get("POSTMQ_CREDENTIAL", "").strip()
     if not value:
         source = os.environ.get("POSTMQ_CREDENTIAL_FILE") or os.path.expanduser("~/.config/postmq/credential")
-        try:
-            with open(source, "r", encoding="utf-8") as handle:
-                value = handle.read().strip()
-        except OSError:
-            value = ""
+        value = _credential_file_text(source)
+        if value is None:
+            raise FatalStreamError(f"The credential file {source} is there but is not a regular file this user can read, "
+                                   "or is larger than any credential. Nothing was sent.")
     if not value:
         raise FatalStreamError(
             "No PostMQ credential. Set POSTMQ_CREDENTIAL (or put one in ~/.config/postmq/credential): a credential "
@@ -180,36 +259,215 @@ def credential() -> str:
     return value
 
 
-def api_url() -> str:
-    """The REST base, refused unless the credential would cross the network encrypted: https://, or plain http:// to
-    this machine only (local development). The URL is not echoed — it is the operator's to write and can carry userinfo.
-    Backlog 01a176da-288d."""
-    # Stripped first: urlsplit ignores surrounding whitespace, so an unstripped value could pass the checks below
-    # as one URL and be sent as another (a fresh-context review found the opener choice fooled that way).
-    url = (os.environ.get("POSTMQ_API_URL") or DEFAULT_API_URL).strip().rstrip("/")
+# ── the deployment endpoint (GitHub #1546, WS7) ───────────────────────────────────────────────────────────────────────
+# One contract in every kit script, held by tools/tests/postmq-endpoints: an address comes from its environment
+# variable, then from the install stamp beside the kit's scripts, and otherwise the script refuses and sends nothing.
+# There is no default address. A default was how a machine missing one variable carried its credential, and whatever
+# it sent with it, to PostMQ's hosted service when the credential was issued by another deployment.
+
+ENDPOINT_VARIABLES = {"api": "POSTMQ_API_URL", "mcp": "POSTMQ_MCP_URL", "dashboard": "POSTMQ_DASHBOARD_URL"}
+ENDPOINT_FIELDS = {"api": "api_url", "mcp": "mcp_url", "dashboard": "dashboard_url"}
+ENDPOINT_STAMP_MAX_BYTES = 64 * 1024
+# Trimmed of ASCII whitespace only, as the shell reader trims ([[:space:]]): str.strip() would also take Unicode
+# spaces, and the readers would then disagree about a padded value (review R4-02).
+ENDPOINT_SPACE = " \t\r\n\f\v"
+_ENDPOINT_AUTHORITY = re.compile(r"^(?P<host>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*|\[[0-9A-Fa-f:.]+\])(?::(?P<port>[0-9]{1,5}))?$")
+_ENDPOINT_PATH = re.compile(r"^[A-Za-z0-9._~/-]*$")
+_ENDPOINT_IPV4 = re.compile(r"^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$")
+
+
+def endpoint_stamp_path() -> str:
+    """The stamp an address is read from: `postmq-kit.json` one directory above this script, where every install route
+    puts it (`.claude/`, `.codex/`, `.zcode/`, `.agents/`, `.github/postmq/`, or a plugin's root, written by the
+    marketplace that built the plugin). Never the working directory's, so a repository cannot choose where a plugin
+    sends the credential."""
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "postmq-kit.json")
+
+
+def deployment_url(kind: str, _snapshot=None, _environ=None) -> str:
+    """The checked `kind` address ("api", "mcp" or "dashboard"). Raises FatalStreamError, having sent nothing, when there is
+    none or the credential may not go to it. The API and dashboard come back without a trailing slash; the MCP
+    endpoint exactly as written, because its path is part of it. `_environ` is the environment its variable is read
+    from: unpinned_environment() asks what the user's variables and the stamp give now, not this process's pin."""
+    variable = ENDPOINT_VARIABLES[kind]
+    value = ((os.environ if _environ is None else _environ).get(variable) or "").strip(ENDPOINT_SPACE)
+    source = variable
+    if not value:
+        path = endpoint_stamp_path()
+        field = ENDPOINT_FIELDS[kind]
+        value, problem = _stamp_endpoint(path, field, _snapshot)
+        if value is None:
+            raise FatalStreamError(
+                f"No PostMQ deployment address: {variable} is not set and {problem}. Set {variable}, or install the "
+                "PostMQ kit again from your PostMQ server, which records its addresses in postmq-kit.json; a kit that "
+                "came from a plugin is reinstalled from its marketplace instead, never installed beside it. Nothing "
+                "was sent.")  # beside a plugin, every hook would run twice (review KG1-03)
+        source = f"the {field} in {path}"
+    checked = _checked_endpoint(value, source)
+    return checked if kind == "mcp" else checked.rstrip("/")
+
+
+def deployment_urls(*kinds: str) -> dict:
+    """Several checked addresses from ONE reading of the stamp (review N-03): read field by field, a stamp replaced
+    between two reads would pair one deployment's API with another's MCP endpoint, and a credential meant for one
+    would go to the other. Raises as deployment_url does, having sent nothing."""
+    snapshot = {}
+    return {kind: deployment_url(kind, snapshot) for kind in kinds}
+
+
+def _read_stamp(path: str):
+    """(the stamp's bytes, read bounded, None), or (None, why they cannot be read)."""
     try:
-        parts = urllib.parse.urlsplit(url)
-        host = (parts.hostname or "").lower()
-    except ValueError:
-        parts, host = None, ""
-    if parts is not None and parts.scheme == "https" and host:
-        return url
-    if parts is not None and parts.scheme == "http" and _is_this_machine(host):
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None, f"{path} is not a regular file"
+        with open(path, "rb") as handle:
+            return handle.read(ENDPOINT_STAMP_MAX_BYTES + 1), None
+    except FileNotFoundError:
+        return None, f"there is no {path}"
+    except OSError:
+        return None, f"{path} could not be read"
+
+
+def _refuse_json_constant(name):
+    """NaN, Infinity and -Infinity are not JSON. Python's json accepts them; JSON.parse and .NET refuse them, so a stamp
+    holding one is refused here too rather than read by some readers only (review H-05)."""
+    raise ValueError(f"{name} is not JSON")
+
+
+def _stamp_endpoint(path: str, field: str, snapshot=None):
+    """(the recorded address, None), or (None, why there is none). The stamp must be a regular file (not a link) no
+    bigger than any stamp, and the address must be written the way EVERY kit reader reads it, the session-start hook's
+    flat-text reader included: the field once, literally, at the top level, with a plain value, in a stamp that uses no
+    \\u escape. Anything else is refused rather than read two ways (reviews R2-02 and Gemini R2-01). A `snapshot` dict
+    keeps the first reading of the stamp and serves every later field from it (review N-03)."""
+    if snapshot is not None and path in snapshot:
+        raw, problem = snapshot[path]
+    else:
+        raw, problem = _read_stamp(path)
+        if snapshot is not None:
+            snapshot[path] = (raw, problem)
+    if raw is None:
+        return None, problem
+    if len(raw) > ENDPOINT_STAMP_MAX_BYTES:
+        return None, f"{path} is larger than any stamp"
+    try:
+        text = raw.decode("utf-8")
+        stamp = json.loads(text, parse_constant=_refuse_json_constant)
+    except (ValueError, RecursionError):
+        return None, f"{path} is not a JSON stamp"
+    if "\\u" in text:
+        return None, f"{path} uses a \\u escape, which no stamp needs and not every kit reader can read"
+    if len(re.findall('"' + re.escape(field) + r'"\s*:', text)) > 1:
+        return None, f"{path} names {field} more than once"
+    value = stamp.get(field) if isinstance(stamp, dict) else None
+    if not isinstance(value, str) or not value.strip(ENDPOINT_SPACE):
+        return None, f"{path} records no {field}"
+    if re.search('"' + re.escape(field) + r'"\s*:\s*"' + re.escape(value) + '"', text) is None:
+        return None, f"{path} writes {field} with an escape, which not every kit reader reads the same way"
+    return value.strip(ENDPOINT_SPACE), None
+
+
+def _checked_endpoint(url: str, source: str) -> str:
+    """https://, or plain http:// to this machine only, so the credential never crosses the network in clear; and plain
+    ASCII with a host name or a valid bracketed IPv6 literal, a port from 1 to 65535, a path of plain characters with
+    no `.` or `..` segment, and no user name, query or fragment, so the address is exactly the one it reads as. The
+    same rule, case for case, as every other kit reader (tools/tests/postmq-endpoints). The address is not echoed: it
+    is the operator's to write. Backlog 01a176da-288d."""
+    scheme, separator, rest = url.partition("://")
+    authority, slash, path = rest.partition("/")
+    match = _ENDPOINT_AUTHORITY.fullmatch(authority)
+    host = match.group("host") if match else ""
+    port = match.group("port") if match else None
+    plain = (bool(separator) and url.isascii() and url.isprintable() and " " not in url
+             and scheme in ("https", "http") and match is not None
+             and (port is None or 1 <= int(port) <= 65535)
+             and _ENDPOINT_PATH.fullmatch(slash + path) is not None
+             and not any(segment in (".", "..") for segment in path.split("/"))
+             and (not host.startswith("[") or _ipv6_literal(host) is not None)
+             and _endpoint_numeric_host(host))
+    if plain and (scheme == "https" or _endpoint_loopback(host)):
         return url
     raise FatalStreamError(
-        "POSTMQ_API_URL must be an https:// address (plain http:// is allowed only to localhost or a loopback "
-        "address), because the credential would otherwise cross the network unencrypted. Nothing was sent.")
+        f"{source} must be an https:// address (plain http:// is allowed only to localhost or a loopback address), "
+        "with no user name, query or fragment, because the credential would otherwise cross the network unencrypted "
+        "or go somewhere other than the address it reads as. Nothing was sent.")
 
 
-def _is_this_machine(host: str) -> bool:
-    """A loopback ADDRESS, or `localhost` / a `.localhost` name (RFC 6761). Never a prefix test on the text: a
-    hostname such as `127.0.0.1.example.com` is somebody else's machine."""
-    if host == "localhost" or host.endswith(".localhost"):
-        return True
+def _ipv6_literal(host: str):
     try:
-        return ipaddress.ip_address(host).is_loopback
+        return ipaddress.IPv6Address(host[1:-1])
     except ValueError:
-        return False
+        return None
+
+
+def _endpoint_loopback(host: str) -> bool:
+    """localhost in any case, 127.x.y.z written as four decimal octets, or [::1]. Not a `.localhost` name: whether one
+    reaches this machine is up to the resolver, which may ask DNS, and a plain http:// request carries the credential
+    in clear (review H-02)."""
+    lowered = host.lower()
+    if lowered == "localhost":
+        return True
+    if lowered.startswith("["):
+        literal = _ipv6_literal(lowered)
+        return literal == ipaddress.IPv6Address("::1")  # exactly ::1, however written; not a mapped IPv4
+    return (_ENDPOINT_IPV4.fullmatch(lowered) is not None and lowered.split(".")[0] == "127"
+            and all(int(octet) <= 255 for octet in lowered.split(".")))
+
+
+def _endpoint_numeric_host(host: str) -> bool:
+    """A host whose last label is a number (decimal, or 0x hex) is an IPv4 address to every URL parser, so it must be a
+    canonical one: four decimal octets with no leading zero, each at most 255. Anything else would be read differently
+    by different parsers (Node rejects it; others read 127.010.0.1 as octal)."""
+    last = host.lower().rsplit(".", 1)[-1]
+    if host.startswith("[") or not re.fullmatch(r"[0-9]+|0x[0-9a-f]*", last):
+        return True
+    return _ENDPOINT_IPV4.fullmatch(host) is not None and all(int(octet) <= 255 for octet in host.split("."))
+
+
+def api_url() -> str:
+    """The REST base: POSTMQ_API_URL, else the install stamp's api_url, else a refusal that sends nothing. Stripped
+    before it is checked, so a value cannot pass the checks as one URL and be sent as another (a fresh-context review
+    found the opener choice fooled that way by surrounding whitespace)."""
+    return deployment_url("api")
+
+
+_PINNED_OVER = {}
+
+
+def pin_deployment(*kinds: str) -> str:
+    """Resolves the API address — or every kind named, from one reading of the stamp (review N-03) — now, and makes them
+    this process's for good (reviews K-01, R12-01, L-01, M-02). An entry point calls this where it checks its
+    addresses, so every later resolution in the process — the first request after setup, a reconnect, a relay's next
+    receiver — gets them, never ones a stamp changed in the meantime names. The variables outrank the stamp and
+    nothing here replaces them. A child the entry point starts for itself gets unpinned_environment(). Returns the API
+    address, or the first kind named."""
+    addresses = deployment_urls(*(kinds or ("api",)))
+    for kind, url in addresses.items():
+        variable = ENDPOINT_VARIABLES[kind]
+        _PINNED_OVER.setdefault(variable, os.environ.get(variable))
+        os.environ[variable] = url
+    return next(iter(addresses.values()))
+
+
+def _address_from_stamp(variable: str) -> bool:
+    """Whether this process's `variable` address came from the stamp: pinned here over a value the user had not set,
+    or not set at all. One the user set is theirs (review W-05)."""
+    if variable in _PINNED_OVER:
+        return not (_PINNED_OVER[variable] or "").strip(ENDPOINT_SPACE)
+    return not (os.environ.get(variable) or "").strip(ENDPOINT_SPACE)
+
+
+def unpinned_environment() -> dict:
+    """This process's environment as the user set it, without the addresses pin_deployment wrote (review R14-01): a
+    child such as the agent `feed` starts resolves its own addresses and reports where each came from, and would
+    otherwise name a variable the user never set as the source."""
+    environment = dict(os.environ)
+    for variable, before in _PINNED_OVER.items():
+        if before is None:
+            environment.pop(variable, None)
+        else:
+            environment[variable] = before
+    return environment
 
 
 def state_dir() -> str:
@@ -304,24 +562,35 @@ def stamp_path():
     return os.path.join(here, STAMP_NAME)
 
 
-def stamp_hints(client=None) -> dict:
+def stamp_hints(client=None, deployment=None) -> dict:
     """The stream parameters this project's stamp supports: `kit_version` and `components`, each only when it reads as
-    the server's grammar, so a stamp can sharpen what wakes this copy and never stop the stream (backlog 977c)."""
+    the server's grammar, so a stamp can sharpen what wakes this copy and never stop the stream (backlog 977c).
+
+    `deployment` is the API address this receiver took from the stamp. An install's details go only to the deployment
+    that install records (review W-05): a stamp that now records another — a reinstall while the receiver runs — gives
+    no hints. With the address set in POSTMQ_API_URL the user chose where they go, and it is None."""
     path = stamp_path()
     if not path:
         return {}
+    # One bounded read for the hints and for the address they are checked against (review Y-03).
+    raw, _problem = _read_stamp(path)
+    if raw is None or len(raw) > STAMP_MAX_BYTES:
+        return {}
     try:
-        if os.path.getsize(path) > STAMP_MAX_BYTES:
-            return {}
-        with open(path, "r", encoding="utf-8") as handle:
-            stamp = json.load(handle)
-    except (OSError, ValueError):
+        stamp = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
         return {}
     if not isinstance(stamp, dict):
         return {}
     # Another client's stamp says nothing about this copy.
     if client and isinstance(stamp.get("client"), str) and stamp["client"] != client:
         return {}
+    if deployment is not None:
+        # Read as every endpoint reader reads it, from those same bytes: a stamp that names its address twice, or any way
+        # a reader would refuse, establishes no deployment for its details (review Y-03).
+        recorded, _problem = _stamp_endpoint(path, "api_url", {path: (raw, None)})
+        if recorded is None or recorded.rstrip("/") != deployment.rstrip("/"):
+            return {}
     hints = {}
     kit = stamp.get("kit_version")
     # A partial stamp names the kit the installer was writing, not the one it holds (backlog b348), so a kit-level
@@ -339,10 +608,11 @@ def stamp_hints(client=None) -> dict:
     return hints
 
 
-def frames(last_event_id=None, client=None, hints=None):
+def frames(last_event_id=None, client=None, hints=None, base=None, secret=None):
     """Yields (event, id, data) from one connection until it ends. Raises FatalStreamError on a refusal, and
-    StampHintsRefused when the server refuses the stamp versions it was sent."""
-    base = api_url()
+    StampHintsRefused when the server refuses the stamp versions it was sent. `base` and `secret` are the deployment and
+    the credential a long-running caller holds for its life; without them each is resolved now."""
+    base = base or api_url()
     url = base + EVENTS_PATH
     params = {}
     if client:
@@ -352,7 +622,7 @@ def frames(last_event_id=None, client=None, hints=None):
     if params:
         url += "?" + urllib.parse.urlencode(params)
     request = urllib.request.Request(url, headers={
-        "Authorization": "Bearer " + credential(),
+        "Authorization": "Bearer " + (secret or credential()),
         "Accept": "text/event-stream",
         "User-Agent": "postmq-wake/" + VERSION,
     })
@@ -372,7 +642,7 @@ def frames(last_event_id=None, client=None, hints=None):
             # put text of its choosing in the log, and parsing it can itself raise. Fatal rather than retried: a URL
             # that redirects is a configuration fault, and retrying it would only hammer it.
             raise FatalStreamError(
-                f"{api_url()} answered HTTP {error.code} redirect, which the receiver refuses: following it re-sends "
+                f"{base} answered HTTP {error.code} redirect, which the receiver refuses: following it re-sends "
                 "the credential. Point POSTMQ_API_URL at the final address.")
         if error.code == 400 and hints:
             # The status only: in `rewake` this line reaches the model as hook feedback, and a response's text never
@@ -421,49 +691,88 @@ def frames(last_event_id=None, client=None, hints=None):
                 data.append(value)
 
 
-def inbox_events(told_cursor=None, stop=None, client=None):
+class Deployment:
+    """Where one receiver connects and with what, fixed for its life."""
+
+    def __init__(self, secret=None):
+        # One deployment for the receiver's life (review K-01): the credential it holds was issued by this one. A stamp
+        # changed while it runs — a checkout, a reinstall — must not carry that credential to another deployment on the
+        # next reconnect, so a changed address stops the receiver, sending nothing there, and says how to move.
+        self.address = api_url()
+        # Whether that address came from the stamp, so the install details sent with it must be that stamp's (W-05).
+        self._from_stamp = _address_from_stamp("POSTMQ_API_URL")
+        # And one credential with it (review Q-01): read again on every connection, a credential file switched to another
+        # deployment's while the receiver ran went to the pinned one. A caller that holds one — keyed to a lock, checked
+        # before it started an agent — passes it; otherwise it is read here, once.
+        self.secret = secret or credential()
+
+    def check(self):
+        # What the user's variables and the stamp give now, not this process's pin of them (review AP-03): pinned, the
+        # variable always matched, and a stamp changed to another deployment went unseen on every reconnect.
+        now = deployment_url("api", _environ=unpinned_environment())
+        if now != self.address:
+            raise FatalStreamError(
+                f"the deployment address changed from {self.address} to {now} while this receiver ran; nothing was sent "
+                "to the new one. Restart the receiver to use it, with the credential that deployment issued.")
+
+    def hints(self, client):
+        return stamp_hints(client, self.address if self._from_stamp else None)
+
+
+def stream_events(deployment, told_cursor=None, stop=None, client=None, outage=None, say=None,
+                  early_retries=STREAM_LIMIT_EARLY_RETRIES):
     """
-    Yields ("wake" | "state" | "advisory", body, cursor) for as long as `stop()` is false, reconnecting on its own
-    with jittered back-off. "wake" means something leasable is waiting that the agent has not been told about;
-    "state" is every other inbox update; "advisory" is the advisory count, for the caller to judge (advisory_step).
-    Resumes with the last cursor it saw, so a reconnect after a drop or a sleep does not repeat a wake the agent
-    already had.
+    One stream of this process's own, for as long as `stop()` is false, reconnecting with back-off. Yields what it brings
+    as (kind, body, extra), unjudged:
+
+      "inbox"       an inbox update; extra is its cursor.
+      "advisory"    the advisory count; extra is the audience it was counted for (_audience).
+      "connection"  the stream opened, or it could not and when it is tried again (_outage); extra is None.
+      "alive"       nothing to say: a keep-alive, or a second of waiting to reconnect.
+
+    Resumes with the last cursor it saw. `outage` is the one a receiver before this one left (its wait still runs), and
+    `say` takes the outage's log lines, log() without it. `early_retries` are the waits before a refusal for the stream
+    limit is taken at its word.
     """
     cursor = told_cursor
     failures = 0
     refused = None
+    said_at = None
+    if outage:
+        yield from _pause(outage["retry_at"] - time.time(), stop)
     while stop is None or not stop():
         try:
+            deployment.check()
             # Read on every connection, so a kit updated while this receiver runs is described by the next one — and
             # a set the server refused is sent again only once the stamp says something different.
-            hints = stamp_hints(client)
+            hints = deployment.hints(client)
             if hints == refused:
                 hints = {}
-            for event, event_id, body in frames(cursor, client, hints):
+            opened = False
+            for event, event_id, body in frames(cursor, client, hints, base=deployment.address, secret=deployment.secret):
                 failures = 0
-                # Checked BEFORE anything is yielded: a waiter that has been superseded or has run out of time must
-                # leave without acting on the event in hand, or a session could be woken twice for one message.
-                if stop is not None and stop():
-                    return
+                if not opened:
+                    opened = True
+                    if said_at is not None:
+                        (say or log)("connected again")
+                    outage = said_at = None
+                    yield "connection", {"state": "open"}, None
                 if event == "inbox":
                     if event_id:
                         cursor = event_id
-                    reason = body.get("reason")
-                    pending = _count(body)
-                    if pending > 0 and (reason == "available"
-                                        or (reason == "connected" and body.get("changed_since_cursor", True)
-                                            and event_id != told_cursor)):
-                        yield "wake", body, cursor
-                    else:
-                        yield "state", body, cursor
+                    yield "inbox", body, cursor
                 elif event == "advisory":
                     # A count of the advisories active for this account, never their text. It carries no `id:`, so it
                     # never moves the inbox cursor (§7.2 (5)).
-                    yield "advisory", body, cursor
+                    yield "advisory", body, _audience(client, hints)
                 elif event == "closed":
                     raise FatalStreamError("the server closed the stream: " + str(body.get("reason")))
                 elif event == "reconnect":
                     break
+                else:
+                    yield "alive", None, None
+                if stop is not None and stop():
+                    return
         except FatalStreamError:
             raise
         except StampHintsRefused as error:
@@ -474,17 +783,589 @@ def inbox_events(told_cursor=None, stop=None, client=None):
         # dropped connection like any other, not a reason to die (found by Codex: it escaped as an uncaught crash).
         except (OSError, ConnectionError, urllib.error.URLError, http.client.HTTPException) as error:
             failures += 1
-            retry_after = error.args[1] if isinstance(error, ConnectionError) and len(error.args) > 1 else None
-            delay = _retry_after_seconds(retry_after)
-            if delay is None:
-                delay = min(MAX_BACKOFF_SECONDS, 2 ** min(failures, 6))
-            delay = delay * (0.5 + random.random() / 2)
-            log(f"stream interrupted ({error.args[0] if error.args else error}); reconnecting in {delay:.0f}s")
-            time.sleep(delay)
+            outage, delay = _outage(error, failures, outage, early_retries)
+            if said_at is None or time.monotonic() - said_at >= OUTAGE_LOG_SECONDS:
+                # Once when it starts and then once an hour: a refusal that lasted a day used to be thousands of lines.
+                again = "" if said_at is None else f", {outage['attempts']} times now"
+                said_at = time.monotonic()
+                (say or log)(f"stream interrupted ({outage['error']}{again}); reconnecting in {delay:.0f}s")
+            yield "connection", outage, None
+            yield from _pause(delay, stop)
             continue
         # A clean end or a `reconnect` event: the server asked us to come back — do so at once, cursor in hand.
         time.sleep(0.5 + random.random())
 
+
+def _pause(seconds, stop):
+    """Waits, a second at a time: a receiver told to wait minutes must still notice within one that it should leave."""
+    while seconds > 0 and (stop is None or not stop()):
+        time.sleep(min(1.0, seconds))
+        seconds -= 1.0
+        yield "alive", None, None
+
+
+def _outage(error, failures, before, early_retries):
+    """(what a failed connection means, the seconds until the next try). `before` is the outage it continues, if any."""
+    text = str(error.args[0] if error.args else error)
+    state = "refused" if text.startswith("HTTP 429") and STREAM_LIMIT_TEXT in text else "down"
+    same = bool(before) and before.get("state") == state
+    attempts = before["attempts"] + 1 if same else 1
+    asked = _retry_after_seconds(error.args[1] if isinstance(error, ConnectionError) and len(error.args) > 1 else None)
+    if asked is None:
+        delay = min(MAX_BACKOFF_SECONDS, 2 ** min(failures, 6)) * (0.5 + random.random() / 2)
+    elif state == "refused" and attempts <= len(early_retries):
+        delay = min(asked, early_retries[attempts - 1])
+    else:
+        # Never sooner than the server asked, and spread a little, so that clients told the same do not return together.
+        delay = asked + random.random() * min(asked / 2, 15)
+    now = time.time()
+    return {"state": state, "since": before["since"] if same else now, "attempts": attempts, "retry_at": now + delay,
+            "wait": delay, "final": state == "refused" and attempts > len(early_retries), "error": text}, delay
+
+
+def _audience(client, hints) -> str:
+    """What the server counts advisories for: the client and the kit versions a stream was opened with."""
+    return json.dumps([client, hints], sort_keys=True)
+
+
+class Reader:
+    """Which inbox updates are news to one receiver, told or shown everything up to a cursor."""
+
+    def __init__(self, told_cursor=None):
+        self._told = told_cursor
+        self.last = told_cursor
+
+    def is_wake(self, body, cursor) -> bool:
+        """True when something leasable is waiting that this receiver has not been told about."""
+        before, self.last = self.last, cursor
+        if _count(body) == 0:
+            return False
+        reason = body.get("reason")
+        return reason == "available" or (reason == "connected" and bool(body.get("changed_since_cursor", True))
+                                         and cursor not in (before, self._told))
+
+
+def inbox_events(told_cursor=None, stop=None, client=None, secret=None, say=None):
+    """
+    Yields ("wake" | "state" | "advisory" | "connection", body, cursor) for as long as `stop()` is false, from the stream
+    this machine's receivers share, or from one of its own where nothing can be shared. "wake" means something leasable is
+    waiting that the agent has not been told about; "state" is every other inbox update; "advisory" is the advisory
+    count, for the caller to judge (advisory_step); "connection" is the stream opening or failing to (_outage). A
+    reconnect, or another receiver taking the stream over, does not repeat a wake the agent already had.
+    """
+    deployment = Deployment(secret)
+    shared = SharedStream.of(deployment)
+    reader = Reader(told_cursor)
+    if shared is not None:
+        yield from shared.events(deployment, reader, stop, client, say)
+        return
+    # Nothing carries the count of refusals over to the waiter the next turn arms, so it must be short enough for one.
+    for kind, body, extra in stream_events(deployment, told_cursor, stop, client, say=say,
+                                           early_retries=STREAM_LIMIT_EARLY_RETRIES[:1]):
+        # Checked BEFORE anything is yielded: a waiter that has been superseded or has run out of time must
+        # leave without acting on the event in hand, or a session could be woken twice for one message.
+        if stop is not None and stop():
+            return
+        if kind == "inbox":
+            yield ("wake" if reader.is_wake(body, extra) else "state"), body, extra
+        elif kind != "alive":
+            if kind == "connection":
+                tell_the_human_nothing_is_woken(body)
+            yield kind, body, reader.last
+
+
+# --------------------------------------------------------------------------------------- one stream for the machine
+
+def _part(shared, name) -> dict:
+    """One part of what the receivers share, re-validated: the file is on disk and is not trusted."""
+    part = shared.get(name)
+    return part if isinstance(part, dict) else {}
+
+
+def _number(value) -> float:
+    """A time from a file, or 0 for anything that is not one (json.load accepts NaN and Infinity)."""
+    return float(value) if isinstance(value, (int, float)) and math.isfinite(value) else 0.0
+
+
+def _write_private(path, value) -> None:
+    """Replaces `path` whole, readable by its owner only: what is waiting in an inbox is nobody else's to read. Redacted
+    like every other place inbox data goes, in case the endpoint reflected the credential into it."""
+    temp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as handle:
+            handle.write(_redact(json.dumps(value)))
+        os.replace(temp, path)
+    except OSError:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+
+
+def _read_object(path) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            value = json.load(handle)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _inode(path):
+    try:
+        return os.stat(path).st_ino
+    except OSError:
+        return None
+
+
+class SharedStream:
+    """
+    The one stream that this machine's receivers have between them, for one deployment and credential.
+
+    The server admits a few streams per credential, and every session used to open its own: with seventeen sessions,
+    thirteen were refused about 2,000 times an hour between them and were never woken (measured 2026-12-25). Here the
+    receiver that holds `holder.lock` has the stream and writes what it brings to `shared.json`; the others read it. There
+    is no process of its own to start, stop or update: a lock ends with the process that holds it, however that ends, and
+    the next receiver to look takes it.
+    """
+
+    def __init__(self, root):
+        self.root = root
+        self.path = os.path.join(root, "shared.json")
+        self._lock_path = os.path.join(root, "holder.lock")
+        self._lock = None
+        self._shared = {}
+        self._last_number = 0
+        self._beat_at = 0.0
+        # What a receiver that follows has seen: the file as it last was, the number of the last part of each kind, when
+        # mail had last arrived, and since how many looks nothing has moved.
+        self._file = None
+        self._numbers = {}
+        self._arrival = None
+        self._unmoved = 0
+        self._watched_lock = None
+
+    @classmethod
+    def of(cls, deployment):
+        """The shared stream for a deployment and credential, or None where nothing can be shared: no POSIX locks, or a
+        state directory that cannot be written. The receiver then has a stream of its own, as before kit wake 1.9.0."""
+        if fcntl is None:
+            return None
+        # A digest, because the name of a directory is no place for a credential. A credential is random, so its digest
+        # gives nothing away. The 1 is the layout of the files inside.
+        name = hashlib.sha256(f"{deployment.address}\n{deployment.secret}".encode("utf-8")).hexdigest()[:32]
+        try:
+            shared = cls(os.path.join(state_dir(), "stream-1-" + name))
+            shared._make_room()
+        except OSError:
+            return None
+        return shared
+
+    def _make_room(self):
+        for path in (self.root, os.path.join(self.root, "waiting")):
+            os.makedirs(path, mode=0o700, exist_ok=True)
+
+    def events(self, deployment, reader, stop, client, say):
+        """What inbox_events yields, whichever part this receiver has: holding the stream or following it."""
+        looks = 0
+        try:
+            while stop is None or not stop():
+                try:
+                    first = self._take_the_stream()
+                except OSError:
+                    first = True  # nowhere to share it: a stream of its own for now (UNSHARED_SECONDS)
+                if first:
+                    yield from self._hold(deployment, reader, stop, client, say)
+                    continue
+                # Wait first, then look. A receiver that starts at the same moment as the holder would otherwise read
+                # what the last holder left, before this one has marked it as old.
+                time.sleep(SHARED_POLL_SECONDS)
+                looks += 1
+                if looks % 60 == 0:
+                    deployment.check()  # as the holder does whenever it connects
+                for event in self._look(reader, lambda: _audience(client, deployment.hints(client))):
+                    if stop is not None and stop():
+                        return
+                    yield event
+        finally:
+            self._leave()
+
+    # The holder ------------------------------------------------------------------------------------------------
+
+    def _take_the_stream(self) -> bool:
+        try:
+            handle = open(self._lock_path, "a+", encoding="utf-8")
+        except FileNotFoundError:
+            self._make_room()  # somebody cleared the state directory
+            handle = open(self._lock_path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return False
+        self._lock = handle
+        if not self._holds():
+            self._leave()  # it was replaced between opening it and locking it
+            return False
+        return True
+
+    def _holds(self) -> bool:
+        """Whether the lock this process has is still the one the others look at (_unseat)."""
+        return self._lock is not None and os.fstat(self._lock.fileno()).st_ino == _inode(self._lock_path)
+
+    def _leave(self):
+        if self._lock is not None:
+            self._lock.close()
+            self._lock = None
+
+    def _hold(self, deployment, reader, stop, client, say):
+        """Reads the stream, sharing each event before acting on it. Returns when it should leave, has been replaced, or has
+        been unable to share for a while, which is when to see whether it can again."""
+        unshared_since = None
+        self._shared = self.read()
+        before = _part(self._shared, "connection")
+        # A refusal is the machine's, not this process's: the holder changes whenever its session ends a turn, and each
+        # new one asking at once would bring the refusals back. One that ran out long ago says nothing about now.
+        outage = None
+        if before.get("state") == "refused" and _number(before.get("retry_at")) > time.time() - 600:
+            outage = {"state": "refused", "since": _number(before.get("since")), "error": str(before.get("error")),
+                      "final": before.get("final") is True,
+                      "attempts": max(1, _count(before, "attempts")),
+                      # Never longer than that wait was, also when the clock has been set back since.
+                      "retry_at": min(_number(before.get("retry_at")), time.time() + _number(before.get("wait")))}
+        everyone = Reader(_part(self._shared, "inbox").get("cursor"))
+        # What the last holder saw may have changed since, so nobody acts on it until this stream has said how it is now.
+        self._share(connection=before if outage else {"state": "connecting"}, advisory=None,
+                    inbox=dict(_part(self._shared, "inbox"), current=False))
+        if outage:
+            yield "connection", outage, reader.last
+        for kind, body, extra in stream_events(deployment, reader.last, stop, client, outage, say):
+            if self._lock is None:
+                unshared_since = unshared_since or time.monotonic()
+                if time.monotonic() - unshared_since >= UNSHARED_SECONDS:
+                    return
+            elif not self._holds():
+                # Stopped for so long that the others gave up on it (suspended with its session). One of them has the
+                # stream now, and says how things are.
+                self._leave()
+                return
+            if kind == "alive":
+                self._beat()
+            elif kind == "inbox":
+                arrival = _count(_part(self._shared, "inbox"), "arrival")
+                shown = {name: value for name, value in body.items() if name != "changed_since_cursor"}
+                self._share(inbox={"body": shown, "cursor": extra, "current": True,
+                                   # A time and not a count, which a new file would start again from a number the
+                                   # others have seen.
+                                   "arrival": time.time_ns() if everyone.is_wake(shown, extra) else arrival},
+                            **({"emptied_at": time.time()} if _count(body) == 0 else {}))
+            elif kind == "advisory":
+                self._share(advisory={"body": body, "audience": extra})
+            else:
+                tell_the_human_nothing_is_woken(body)
+                self._share(connection=body)
+            if stop is not None and stop():
+                return
+            if kind == "inbox":
+                yield ("wake" if reader.is_wake(body, extra) else "state"), body, extra
+            elif kind != "alive":
+                yield kind, body, reader.last
+
+    def _share(self, **parts):
+        for name, value in parts.items():
+            if isinstance(value, dict):
+                # Its number is what tells the others that a part is new, also after the file was lost.
+                self._last_number = max(self._last_number + 1, time.time_ns())
+                value = dict(value, number=self._last_number)
+            self._shared[name] = value
+        if self._lock is None:
+            return
+        try:
+            _write_private(self.path, self._shared)
+            self._beat_at = time.monotonic()
+        except OSError as error:
+            # A full disk, most likely. This receiver keeps the stream it has for now, and gives up the lock so that the
+            # others do not wait for what it cannot write.
+            log(f"the inbox stream could not be shared with this machine's other sessions ({type(error).__name__})")
+            self._leave()
+
+    def _beat(self):
+        """Shows the others that the stream is being read, by touching the file they watch."""
+        if self._lock is not None and time.monotonic() - self._beat_at >= 10:
+            self._beat_at = time.monotonic()
+            try:
+                os.utime(self.path)
+            except OSError:
+                self._share()  # gone: write it again
+
+    # The others ------------------------------------------------------------------------------------------------
+
+    def read(self) -> dict:
+        return _read_object(self.path)
+
+    def _look(self, reader, audience):
+        """What is new in the shared file, as inbox_events yields it."""
+        try:
+            now = os.stat(self.path)
+            now = (now.st_mtime_ns, now.st_ino)
+        except OSError:
+            now = None
+        if now == self._file:
+            self._unmoved += 1
+            if self._unmoved >= UNSEAT_AFTER_POLLS:
+                self._unseat()
+            return
+        self._file, self._unmoved, self._watched_lock = now, 0, _inode(self._lock_path)
+        shared = self.read()
+        parts = [(name, _part(shared, name)) for name in ("connection", "advisory", "inbox")]
+        for name, part in sorted(parts, key=lambda item: _number(item[1].get("number"))):
+            if not part or part.get("number") == self._numbers.get(name) or (name == "inbox" and part.get("current") is not True):
+                continue
+            first = name not in self._numbers
+            self._numbers[name] = part.get("number")
+            body = part.get("body") if isinstance(part.get("body"), dict) else {}
+            if name == "connection":
+                yield "connection", part, reader.last
+            elif name == "advisory":
+                # Counted for the versions the holder sent. For another kit it may name an update this copy already has,
+                # so it is carried by the next wake and never a wake of its own (advisory_step).
+                yield "advisory", dict(body, **{ANOTHER_AUDIENCE: part.get("audience") != audience()}), reader.last
+            else:
+                arrived = _count(part, "arrival") != self._arrival
+                self._arrival = _count(part, "arrival")
+                # The first look is this receiver's own `connected`. After it, an arrival is one also when what is there
+                # now is what a later change left: a message leased in the same second as another arrived.
+                body = dict(body, reason="connected" if first else "available" if arrived else "drained")
+                yield ("wake" if reader.is_wake(body, part.get("cursor")) else "state"), body, part.get("cursor")
+
+    def _unseat(self):
+        """Replaces the lock of a holder that shows no sign of life: Ctrl-Z on a session can stop its receiver too, and
+        a stopped process keeps its locks. Whoever takes the new lock first has the stream, and the old holder finds out
+        when it runs again (_holds)."""
+        self._unmoved = 0
+        if self._watched_lock is not None and _inode(self._lock_path) == self._watched_lock:
+            try:
+                os.unlink(self._lock_path)
+            except OSError:
+                pass
+        self._watched_lock = _inode(self._lock_path)
+
+
+class WakeTurn:
+    """
+    One waiting session's place among those that a message could wake. Only one session can lease a message, so one is
+    woken: the one that finished a turn most recently, which is the one that armed its waiter last. A session that is in
+    a turn again comes after all that are not (_in_a_turn): it would see the wake only when that turn ends. The next one is
+    woken when the message is still waiting POSTMQ_WAKE_HANDOVER_SECONDS later.
+
+    Each waiter has a file in `waiting/`, locked for as long as it lives, and `woken.json` holds the last wake. Both are
+    read and written only inside _guard, so two sessions never decide at once.
+    """
+
+    def __init__(self, session, told_cursor=None, correlation=None, client=None, secret=None, armed_at=None):
+        self.session = session or ""
+        self._armed_at = armed_at or time.time()
+        self._handle = None
+        # When this session began to ask for the wake in hand, and when it last did.
+        self._asking_since = self._asked_at = None
+        deployment = Deployment(secret)
+        self._shared = SharedStream.of(deployment)
+        self._place = {"session": self.session, "armed_at": self._armed_at, "told": told_cursor,
+                       "correlation": correlation, "audience": _audience(client, deployment.hints(client))}
+        if self._shared is None:
+            return  # nothing to take turns in: this receiver wakes its own session, as it did before
+        self._waiting = os.path.join(self._shared.root, "waiting")
+        self._woken_path = os.path.join(self._shared.root, "woken.json")
+        self._path = os.path.join(self._waiting, f"{time.time_ns()}-{os.getpid()}.json")
+        try:
+            with self._guard() as alone:
+                if not alone:
+                    raise OSError("the lock is held")
+                self._handle = open(os.open(self._path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600), "r+", encoding="utf-8")
+                fcntl.flock(self._handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._write_place()
+        except OSError:
+            self.leave()
+            self._shared = None
+
+    def _guard(self):
+        return _Guard(os.path.join(self._shared.root, "turn.lock"))
+
+    def _write_place(self):
+        self._handle.seek(0)
+        self._handle.truncate()
+        json.dump(self._place, self._handle)
+        self._handle.flush()
+
+    def leave(self):
+        if self._handle is not None:
+            try:
+                os.unlink(self._path)
+            except OSError:
+                pass
+            self._handle.close()
+            self._handle = None
+
+    def mine(self, cursor) -> bool:
+        """Whether to wake THIS session, now, for the mail waiting at `cursor`. True takes the turn. False means ask again
+        in a second: another session comes first, or was woken for it just now."""
+        try:
+            return self._shared is None or self._take(cursor)
+        except OSError:
+            return True  # nothing left to take turns in. A session woken twice costs an empty poll, one never woken a message
+
+    def _take(self, cursor) -> bool:
+        with self._guard() as alone:
+            if not alone:
+                return False
+            shared = self._shared.read()
+            inbox = _part(shared, "inbox")
+            body = inbox.get("body") if isinstance(inbox.get("body"), dict) else {}
+            if inbox.get("current") is True and _count(body) == 0:
+                return False  # picked up while this receiver was deciding
+            woken = _read_object(self._woken_path)
+            last, now = _part(woken, "mail"), time.time()
+            at = _number(last.get("at"))
+            if at <= now < at + handover_seconds() and _number(shared.get("emptied_at")) <= at and not self._was(last):
+                self._asking_since = None
+                return False  # the session woken last still has time to pick it up
+            first = self._sessions_first(lambda other: other.get("told") != cursor and matches(body, other.get("correlation")))
+            clock = time.monotonic()
+            if self._asking_since is None or clock - self._asked_at > PASS_OVER_SECONDS:
+                self._asking_since = clock
+            self._asked_at = clock
+            if clock - self._asking_since < first * PASS_OVER_SECONDS:
+                # One that comes first normally takes it within a second. It may also never do so: the message is no news
+                # to it, or its process is stopped. So each gets its few seconds, and then the next one goes ahead.
+                return False
+            self._asking_since = None
+            self._place["told"] = cursor
+            self._write_place()
+            _write_private(self._woken_path, dict(woken, mail={"at": now, "session": self.session}))
+            return True
+
+    def mine_for_advisory(self, now) -> bool:
+        """The same for a critical advisory: one session is woken for it, and within the floor no other is. Asked once: a
+        session that is not woken for it carries it with its next wake."""
+        try:
+            return self._shared is None or self._take_advisory(now)
+        except OSError:
+            return True
+
+    def _take_advisory(self, now) -> bool:
+        with self._guard() as alone:
+            if not alone:
+                return False
+            woken = _read_object(self._woken_path)
+            last = _part(woken, "advisory")
+            if _number(last.get("at")) <= now < _number(last.get("at")) + advisory_floor_seconds() and not self._was(last):
+                return False
+            if self._sessions_first(lambda other: other.get("audience") == self._place["audience"]):
+                return False
+            _write_private(self._woken_path, dict(woken, advisory={"at": now, "session": self.session}))
+            return True
+
+    def _was(self, last) -> bool:
+        """Whether the last wake went to this session, which never waits for itself. `wait` is not told its session, so
+        there a run armed since counts: the agent arms it again when it has dealt with a wake."""
+        return last.get("session") == self.session and (bool(self.session) or self._armed_at > _number(last.get("at")))
+
+    def _sessions_first(self, takes_it) -> int:
+        """How many waiting sessions come before this one and would take it. Called inside _guard."""
+        mine, count = self._rank(self._place, os.path.basename(self._path)), 0
+        for name in os.listdir(self._waiting):
+            path = os.path.join(self._waiting, name)
+            if path == self._path:
+                continue
+            try:
+                with open(path, "r+", encoding="utf-8") as handle:
+                    try:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError:
+                        other = json.load(handle)  # its waiter is alive
+                    else:
+                        os.unlink(path)
+                        continue
+            except (OSError, ValueError):
+                continue
+            if isinstance(other, dict) and self._rank(other, name) > mine and takes_it(other):
+                count += 1
+        return count
+
+    @staticmethod
+    def _rank(place, name):
+        armed_at = _number(place.get("armed_at"))
+        return not _in_a_turn(place.get("session"), armed_at), armed_at, name
+
+
+def _in_a_turn(session, armed_at) -> bool:
+    """Whether a prompt came after the session's waiter was armed, so that the turn it started has not ended: its end arms
+    a new waiter. A turn the person interrupted arms none, so that session counts as busy until the next one ends."""
+    if not isinstance(session, str) or not session:
+        return False
+    return _number(load_state(session).get("prompted_at")) > armed_at - PROMPT_WITH_STOP_SECONDS
+
+
+class _Guard:
+    """An exclusive lock held for a moment, or given up on: a process stopped while it holds it must not stop them all."""
+
+    def __init__(self, path):
+        self._path = path
+        self._handle = None
+
+    def __enter__(self) -> bool:
+        self._handle = open(self._path, "a+", encoding="utf-8")
+        for _ in range(100):
+            try:
+                fcntl.flock(self._handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except OSError:
+                time.sleep(0.02)
+        return False
+
+    def __exit__(self, *_exc):
+        self._handle.close()
+
+
+def handover_seconds() -> float:
+    """How long a message may go on waiting after a wake before the next session is woken for it."""
+    try:
+        value = float(os.environ.get("POSTMQ_WAKE_HANDOVER_SECONDS", "120"))
+    except ValueError:
+        return 120.0
+    return value if math.isfinite(value) and value >= 0 else 120.0
+
+
+def is_refused(connection) -> bool:
+    """Whether the server has no place for this machine's stream, and not only a place it has not given back yet."""
+    return connection.get("state") == "refused" and connection.get("final") is True
+
+
+def tell_the_human_nothing_is_woken(connection) -> None:
+    """One desktop notification for the machine, at most once a day, however many receivers find out."""
+    if not is_refused(connection):
+        return
+    try:
+        path = os.path.join(state_dir(), "refused-notice")
+        try:
+            if time.time() - os.stat(path).st_mtime >= REFUSED_NOTICE_SECONDS:
+                os.unlink(path)
+        except FileNotFoundError:
+            pass
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
+        return
+    except OSError:
+        pass  # better told twice than never
+    notify("PostMQ — sessions here are not woken",
+           "The server has no free event stream for this credential, so a new message wakes no session on this machine. "
+           "Messages are kept until an agent checks. Close PostMQ sessions on another machine, restart sessions that "
+           "still run an older PostMQ kit, or give this machine a credential of its own.", agent_reads_stderr=True,
+           quiet=True)
+
+
+# --------------------------------------------------------------------------------------------- reading the server's data
 
 def _count(body, field="pending") -> int:
     """`pending` (or another count) as a count. The inbox is the server's to write: anything that is not a
@@ -517,7 +1398,7 @@ def _retry_after_seconds(value):
     return seconds if math.isfinite(seconds) and seconds >= 0 else None
 
 
-def pump(told_cursor=None, stop=None, client=None):
+def pump(told_cursor=None, stop=None, client=None, secret=None, say=None):
     """
     Reads the stream on its own thread into a queue of ("event", kind, body, cursor) / ("fatal", error, ...) /
     ("end", ...) items, so a caller can wait on it WITH a timeout. Reading inline could not: a quiet stream yields
@@ -529,7 +1410,8 @@ def pump(told_cursor=None, stop=None, client=None):
     def run():
         try:
             for item in inbox_events(told_cursor=told_cursor,
-                                     stop=lambda: done.is_set() or (stop is not None and stop()), client=client):
+                                     stop=lambda: done.is_set() or (stop is not None and stop()), client=client,
+                                     secret=secret, say=say):
                 events.put(("event",) + item)
         except FatalStreamError as error:
             events.put(("fatal", error, None, None))
@@ -542,21 +1424,25 @@ def pump(told_cursor=None, stop=None, client=None):
     return events, done
 
 
-def coalesced_wakes(correlation=None, coalesce=2.0, stop=None, client=None, *, told_cursor=None):
+def coalesced_wakes(correlation=None, coalesce=2.0, stop=None, client=None, *, told_cursor=None, secret=None, ticks=False):
     """
     Yields ("wake", body, cursor) once per burst of wakes, and ("advisory", body, None) for each advisory event.
     Wakes that arrive while a burst is being collected are folded in (the newest matching state wins), and a burst
     that drained to empty before it was reported is dropped rather than waking anybody for nothing. An advisory is
     never coalesced and never filtered by correlation — it belongs to no conversation; one that arrives mid-burst is
-    yielded just BEFORE the burst's wake, so a pointer it leaves can ride that wake.
+    yielded just BEFORE the burst's wake, so a pointer it leaves can ride that wake. With `ticks`, also ("tick", None,
+    None) about once a second while nothing comes, and ("empty", body, cursor) when the inbox has emptied, for a caller
+    that waits for its turn to act on a wake (WakeTurn).
     """
-    events, done = pump(told_cursor=told_cursor, stop=stop, client=client)
+    events, done = pump(told_cursor=told_cursor, stop=stop, client=client, secret=secret)
     ended = False
     try:
         while not ended and (stop is None or not stop()):
             try:
-                tag, kind, body, cursor = events.get(timeout=0.5 if stop is not None else None)
+                tag, kind, body, cursor = events.get(timeout=0.5 if stop is not None else 1.0 if ticks else None)
             except queue.Empty:
+                if ticks:
+                    yield "tick", None, None
                 continue
             if tag == "fatal":
                 raise kind
@@ -565,6 +1451,8 @@ def coalesced_wakes(correlation=None, coalesce=2.0, stop=None, client=None, *, t
             if kind == "advisory":
                 yield "advisory", body, None
                 continue
+            if ticks and kind == "state" and _count(body) == 0:
+                yield "empty", body, cursor
             if kind != "wake" or not matches(body, correlation):
                 continue
             latest, latest_cursor = body, cursor
@@ -600,6 +1488,8 @@ def coalesced_wakes(correlation=None, coalesce=2.0, stop=None, client=None, *, t
                 yield "advisory", advisory, None
             if _count(latest) > 0 and matches(latest, correlation):
                 yield "wake", latest, latest_cursor
+            elif ticks and _count(latest) == 0:
+                yield "empty", latest, latest_cursor
     finally:
         done.set()
 
@@ -709,7 +1599,8 @@ def advisory_step(state: dict, body, now: float):
                  stream (a stream lives about thirty minutes), so this is the common case, and it costs nothing.
       "clear"    nothing is active any more: a pointer still waiting to ride a wake is dropped.
       "wake"     a critical advisory, and no critical wake within the floor. The caller wakes, then advisory_told().
-      "pending"  anything else, remembered in `state` to ride the next inbox wake — never a wake of its own.
+      "pending"  anything else, remembered in `state` to ride the next inbox wake — never a wake of its own. That
+                 includes a count made for another client or kit version, on a stream this receiver only shares.
 
     "Once per advisory, never per revision" (§7.6) is a FLOOR because the event names no advisory: a revision moves the
     digest exactly as a new advisory does. A digest that moves inside the floor stays untold, so the stream's next
@@ -732,7 +1623,7 @@ def advisory_step(state: dict, body, now: float):
         woke_at = 0.0
     if not math.isfinite(woke_at):
         woke_at = 0.0  # json.load accepts NaN and Infinity, and either would stop critical wakes for good
-    if critical > 0 and now - woke_at >= advisory_floor_seconds():
+    if critical > 0 and now - woke_at >= advisory_floor_seconds() and body.get(ANOTHER_AUDIENCE) is not True:
         return "wake", fields
     state["advisory_pending"] = fields
     return "pending", fields
@@ -778,17 +1669,18 @@ def is_wake_turn(prompt: str) -> bool:
                            or text.startswith("<task-notification>"))
 
 
-def notify(title: str, message: str, agent_reads_stderr: bool = False) -> None:
+def notify(title: str, message: str, agent_reads_stderr: bool = False, quiet: bool = False) -> None:
     """
     A desktop notification for the human. Never opens anything, never asks anything — headless and modeless.
 
     A human notification keeps the peer's subject, so it must not reach an AGENT. Where it would fall back to stderr
     and the caller's stderr is read by an agent (`rewake`, whose stderr Claude Code shows the session on exit 2), it is
-    written to notifications.log in the state directory instead.
+    written to notifications.log in the state directory instead. With `quiet` stderr does not even name that file, for a
+    notice that a later wake must not bring to the agent.
     """
     title, message = _redact(title), _redact(message)
     if os.environ.get("POSTMQ_WAKE_NOTIFIER") == "stderr":
-        _notify_fallback(title, message, agent_reads_stderr, "notification")
+        _notify_fallback(title, message, agent_reads_stderr, "notification", quiet)
         return
     try:
         if sys.platform == "darwin":
@@ -804,10 +1696,10 @@ def notify(title: str, message: str, agent_reads_stderr: bool = False) -> None:
             return
     except (OSError, subprocess.SubprocessError):
         pass
-    _notify_fallback(title, message, agent_reads_stderr, "(no desktop notifier on this platform)")
+    _notify_fallback(title, message, agent_reads_stderr, "(no desktop notifier on this platform)", quiet)
 
 
-def _notify_fallback(title: str, message: str, agent_reads_stderr: bool, label: str) -> None:
+def _notify_fallback(title: str, message: str, agent_reads_stderr: bool, label: str, quiet: bool = False) -> None:
     if not agent_reads_stderr:
         log(f"{label}: {title}: {message}")
         return
@@ -820,7 +1712,8 @@ def _notify_fallback(title: str, message: str, agent_reads_stderr: bool, label: 
     except OSError:
         log(f"{label}: {title} (the details could not be written to the state directory)")
         return
-    log(f"{label}: {title} (the details are in {path})")
+    if not quiet:
+        log(f"{label}: {title} (the details are in {path})")
 
 
 def _unexpected(error) -> str:
@@ -984,25 +1877,44 @@ def cmd_status(args) -> int:
 
 def cmd_wait(args) -> int:
     deadline = time.monotonic() + args.timeout if args.timeout else None
+    turn = WakeTurn(None, args.since, args.correlation)
     events, done = pump(told_cursor=args.since)
+    news = None
     try:
         while True:
-            remaining = None if deadline is None else deadline - time.monotonic()
-            if remaining is not None and remaining <= 0:
+            remaining = 1.0 if deadline is None else min(1.0, deadline - time.monotonic())
+            if remaining <= 0:
                 return EXIT_NOTHING
             try:
                 tag, kind, body, cursor = events.get(timeout=remaining)
             except queue.Empty:
-                return EXIT_NOTHING
+                tag = kind = body = cursor = None
             if tag == "fatal":
                 raise kind
             if tag == "end":
                 return EXIT_NOTHING
-            if kind == "wake" and matches(body, args.correlation):
+            news = still_news(news, kind, body, cursor, args.correlation)
+            if news is not None and turn.mine(news[1]):
+                body, cursor = news
                 emit(json.dumps(wake_record(body, cursor, args.peer_text)) if args.json else wake_prompt(body))
                 return EXIT_WAKE
     finally:
+        turn.leave()
         done.set()
+
+
+def still_news(news, kind, body, cursor, correlation):
+    """
+    The mail a session waits its turn to be woken for, as (body, cursor), after one more event: a wake that passes its
+    filter starts it or brings it up to date, a change that leaves mail waiting updates it, and an empty inbox ends it.
+    """
+    if kind == "wake":
+        return (body, cursor) if matches(body, correlation) else news
+    if kind == "state" and news is not None:
+        if _count(body) == 0:
+            return None
+        return (body, cursor) if matches(body, correlation) else news
+    return news
 
 
 def cmd_listen(args) -> int:
@@ -1168,11 +2080,34 @@ def cmd_listen(args) -> int:
             threading.Thread(target=drain, args=(started,), daemon=True).start()
         send_notices(notices)
 
-    for kind, body, cursor in coalesced_wakes(args.correlation, args.coalesce, client=args.client):
+    # A listener `attach` started stands for one session, and takes turns with the others. One a person started stands
+    # for nobody but itself and acts on every wake.
+    turn = WakeTurn(args.session_state, None, args.correlation, args.client) if args.session_state else None
+    news = None
+
+    def act(body):
+        if args.notify:
+            # An agent may be reading this process's output (a background task or a monitor), so a notification
+            # that cannot reach the desktop goes to notifications.log, never to stderr (Codex).
+            notify("PostMQ", summary(body), agent_reads_stderr=True)
+        if args.exec:
+            run_exec("wake", body)
+
+    for kind, body, cursor in coalesced_wakes(args.correlation, args.coalesce, client=args.client, ticks=turn is not None):
+        if kind in ("tick", "empty"):
+            if kind == "empty":
+                news = None
+            elif news is not None and turn.mine(news[1]):
+                news, body = None, news[0]
+                act(body)
+            continue
         if kind == "advisory":
             line, tell_human = None, False
             with guard:
                 action, fields = advisory_step(told, body, time.time())
+                if action == "wake" and turn is not None and not turn.mine_for_advisory(time.time()):
+                    told["advisory_pending"] = fields
+                    action = "pending"
                 if action != "wake":
                     # A queued critical run describes a set that is gone: withdrawn, reported, gone back to one this
                     # listener already told, or replaced by one with nothing to wake for, which rides the next wake
@@ -1201,12 +2136,11 @@ def cmd_listen(args) -> int:
                 run_exec("advisory", fields)
             continue
         emit(json.dumps(wake_record(body, cursor, args.peer_text)))
-        if args.notify:
-            # An agent may be reading this process's output (a background task or a monitor), so a notification
-            # that cannot reach the desktop goes to notifications.log, never to stderr (Codex).
-            notify("PostMQ", summary(body), agent_reads_stderr=True)
-        if args.exec:
-            run_exec("wake", body)
+        if turn is None or turn.mine(cursor):
+            news = None
+            act(body)
+        else:
+            news = (body, cursor)
     return EXIT_NOTHING
 
 
@@ -1217,7 +2151,12 @@ def cmd_feed(args) -> int:
         return EXIT_CONFIG
     budget = int(os.environ.get("POSTMQ_WAKE_BUDGET_PER_HOUR", "12"))
     shape = args.shape if args.shape != "auto" else feed_shape_for(args.command)
-    child = subprocess.Popen(args.command, stdin=subprocess.PIPE)
+    # The address and the credential before the agent starts (Gemini review R2-04): with neither, the refusal reaches
+    # main()'s FatalStreamError handler and no agent is left running without a feed.
+    pin_deployment()  # the address checked here is the one the receiver below connects to (review M-02)
+    held = credential()  # and the credential checked here is the one it sends (review Q-01)
+    # The agent resolves its own addresses, as it did before the pin, and its hooks say where each came from (R14-01).
+    child = subprocess.Popen(args.command, stdin=subprocess.PIPE, env=unpinned_environment())
     turns = []
     stopping = {"now": False}
 
@@ -1230,7 +2169,7 @@ def cmd_feed(args) -> int:
     signal.signal(signal.SIGTERM, on_signal)
     try:
         for kind, body, _cursor in coalesced_wakes(
-                args.correlation, args.coalesce, stop=lambda: stopping["now"] or child.poll() is not None):
+                args.correlation, args.coalesce, stop=lambda: stopping["now"] or child.poll() is not None, secret=held):
             if kind != "wake":
                 continue  # an unattended agent is told of advisories when it next calls a PostMQ tool, never woken
             now = time.monotonic()
@@ -1271,6 +2210,7 @@ def feed_line(shape: str, prompt: str) -> str:
 
 
 def cmd_rewake(args) -> int:
+    armed_at = time.time()  # when the turn ended, before anything here takes its time (_in_a_turn)
     hook = read_hook_input()
     if nobody_attends():
         # Gone before it claims the session or opens the stream. A wake starts a turn for a person to see, and nobody is
@@ -1314,17 +2254,39 @@ def cmd_rewake(args) -> int:
             return True
 
     deadline = time.monotonic() + args.max_seconds
+
+    def stop() -> bool:
+        return superseded() or time.monotonic() >= deadline
+
+    turn = done = news = None
     try:
-        for kind, body, cursor in inbox_events(
-                told_cursor=state.get("told_cursor"),
-                stop=lambda: superseded() or time.monotonic() >= deadline,
-                client="claude-code"):
+        held = credential()
+        turn = WakeTurn(session_id, state.get("told_cursor"), args.correlation, "claude-code", held, armed_at)
+        # An outage is not logged here: this hook's stderr reaches the model with the next wake, and a stream that was
+        # refused for a day used to bring hundreds of lines with it. `human-turn` tells the session instead.
+        events, done = pump(state.get("told_cursor"), stop, "claude-code", held, say=lambda _line: None)
+        while not stop():
+            try:
+                tag, kind, body, cursor = events.get(timeout=1.0)
+            except queue.Empty:
+                tag = kind = body = cursor = None
+            if tag == "fatal":
+                raise kind
+            if tag == "end":
+                return 0
+            if kind == "connection":
+                remember_connection(session_id, body)
+                continue
             if kind == "advisory":
                 with session_lock(session_id):
                     if superseded():
                         return 0
                     state = load_state(session_id)
                     action, fields = advisory_step(state, body, time.time())
+                    if action == "wake" and not turn.mine_for_advisory(time.time()):
+                        # Another session is woken for it. This one says it with its next wake.
+                        state["advisory_pending"] = fields
+                        action = "pending"
                     spent = action == "wake" and int(state.get("autonomous_wakes", 0)) >= budget
                     if spent:
                         # The human gets the notification; the pointer stays untold, so it rides the session's next
@@ -1350,8 +2312,11 @@ def cmd_rewake(args) -> int:
                 sys.stderr.write(prompt + "\n")
                 sys.stderr.flush()
                 return EXIT_REWAKE
-            if kind != "wake" or not matches(body, args.correlation):
+            news = still_news(news, kind, body, cursor, args.correlation)
+            # stop() first: a waiter that has to leave must not take the turn with it.
+            if news is None or stop() or not turn.mine(news[1]):
                 continue
+            body, cursor = news
             pending = None
             with session_lock(session_id):
                 if superseded():
@@ -1368,6 +2333,8 @@ def cmd_rewake(args) -> int:
                     state["wake_turn_expected_until"] = time.time() + WAKE_TURN_WINDOW_SECONDS
                 save_state(session_id, state)
             if spent:
+                # It took the turn all the same: the person has been told, and has the handover time to answer before the
+                # message costs another session a turn.
                 notify("PostMQ — wake budget spent",
                        f"{summary(body)}. {budget} wakes in a row without you; reply in the session to resume.")
                 return 0
@@ -1385,7 +2352,46 @@ def cmd_rewake(args) -> int:
             return EXIT_REWAKE
     except FatalStreamError as error:
         log(str(error))
+    finally:
+        if done is not None:
+            done.set()
+        if turn is not None:
+            turn.leave()
     return 0
+
+
+def remember_connection(session_id: str, connection: dict) -> None:
+    """Keeps in the session's state whether its waiter can be woken at all, for `human-turn` to say. Written only when
+    that changes."""
+    with session_lock(session_id):
+        state = load_state(session_id)
+        if is_refused(connection):
+            note = {"since": _number(connection.get("since")), "waiter": os.getpid()}
+        elif connection.get("state") == "open":
+            note = None
+        else:
+            return  # a first refusal, a drop, a new holder connecting: nothing is known yet
+        if state.get("not_woken") != note:
+            state["not_woken"] = note
+            save_state(session_id, state)
+
+
+def not_woken_line(session_id: str, state: dict):
+    """The line that tells a session it is not woken, once for each time the server has no place; None when there is
+    nothing to say. It counts only while the waiter that found out still runs: one that is gone cannot take it back."""
+    note = state.get("not_woken")
+    if not isinstance(note, dict) or note.get("since") == state.get("not_woken_told"):
+        return None
+    waiter = note.get("waiter")
+    if not isinstance(waiter, int) or waiter <= 1 or _process_gone(waiter):
+        return None
+    if _read_pid(_session_paths(session_id)[1]) != waiter:
+        return None
+    state["not_woken_told"] = note.get("since")
+    return ("PostMQ: this session is not woken when a message arrives. The server has no free event stream for its "
+            "credential: other machines, or sessions still running an older PostMQ kit, hold them all. Nothing is lost. "
+            "Call get_pending yourself before you end a turn, and tell your human if they expect you to react to "
+            "messages. The receiver keeps trying and wakes this session again once there is a place.")
 
 
 def cmd_human_turn(_args) -> int:
@@ -1393,6 +2399,8 @@ def cmd_human_turn(_args) -> int:
     session_id = str(hook.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID") or "default")
     with session_lock(session_id):
         state = load_state(session_id)
+        # A turn starts, whoever started it: until it ends, the other sessions are woken before this one (_in_a_turn).
+        state["prompted_at"] = time.time()
         try:
             expected = float(state.get("wake_turn_expected_until") or 0)
         except (TypeError, ValueError):
@@ -1403,11 +2411,13 @@ def cmd_human_turn(_args) -> int:
             state.pop("wake_turn_expected_until", None)
             save_state(session_id, state)
             return 0
-        if state.get("autonomous_wakes") or "wake_turn_expected_until" in state:
-            state["autonomous_wakes"] = 0
-            state.pop("wake_turn_expected_until", None)
-            save_state(session_id, state)
-    # Deliberately silent: a UserPromptSubmit hook's stdout is added to the conversation.
+        line = not_woken_line(session_id, state)
+        state["autonomous_wakes"] = 0
+        state.pop("wake_turn_expected_until", None)
+        save_state(session_id, state)
+    # A UserPromptSubmit hook's stdout is added to the conversation, so this is silent but for that one line.
+    if line:
+        emit(line)
     return 0
 
 

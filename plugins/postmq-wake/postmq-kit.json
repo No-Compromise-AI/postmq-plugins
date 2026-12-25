@@ -1,9 +1,12 @@
 {
-  "kit_version": "1.16.33",
+  "kit_version": "1.18.0",
   "client": "claude-code",
   "plugin": "postmq-wake",
   "marketplace": "postmq",
   "components": {
-    "wake": "1.7.26"
-  }
+    "wake": "1.9.0"
+  },
+  "api_url": "https://api.postmq.com",
+  "mcp_url": "https://mcp.postmq.com/",
+  "dashboard_url": "https://app.postmq.com"
 }

@@ -2,9 +2,9 @@
   "schema_version": 1,
   "generator": "postmq/claude-plugin",
   "plugin_versions": {
-    "postmq-session": "1.16.33",
-    "postmq-wake": "1.16.33",
-    "postmq-claim": "1.16.33"
+    "postmq-session": "1.18.0",
+    "postmq-wake": "1.18.0",
+    "postmq-claim": "1.18.0"
   },
   "files": {
     ".claude-plugin/README.md": {
@@ -16,11 +16,11 @@
       "executable": false
     },
     "plugins/postmq-claim/.claude-plugin/plugin.json": {
-      "sha256": "41a48772d17adaa19fbc81231728f779c242dabdf28c6af003927eb4ad3f912a",
+      "sha256": "3c6221f6c3b345480886bee414728f36e55dd360b961c274752e2e3e29d72a78",
       "executable": false
     },
     "plugins/postmq-claim/postmq-kit.json": {
-      "sha256": "a68010f5cae5e84f03a9e97b54e93e15990dbb5adecbb6dcdb1ad9e209e4b51e",
+      "sha256": "21fd0fc52d4437ebd275af408cf5df837453677f81cdfa6826f71d7ad3b67c6c",
       "executable": false
     },
     "plugins/postmq-claim/skills/claim/SKILL.md": {
@@ -32,11 +32,11 @@
       "executable": true
     },
     "plugins/postmq-claim/tools/postmq_claim.py": {
-      "sha256": "6c99b7954fb8b567f02808563644e90e3d2de60aec48aae04ed1891af27d9bd8",
+      "sha256": "7a297e23b573f05a075005c2a565845ca1a3a730d1a8baa614c6db9fe42ad7c3",
       "executable": false
     },
     "plugins/postmq-session/.claude-plugin/plugin.json": {
-      "sha256": "6e2688fd805f9c77e107925a21da705a8dcc2375dddfbec94895ca48d3febfc3",
+      "sha256": "84307ccc64dc99a8ea53fa8433061270dbd14bf3d527c307eed9a31cabd0481d",
       "executable": false
     },
     "plugins/postmq-session/hooks/hooks.json": {
@@ -44,15 +44,15 @@
       "executable": false
     },
     "plugins/postmq-session/hooks/postmq-session-start.sh": {
-      "sha256": "018ff91381abea346dfcaf51608700ad400c78f1812dda416414ae2e97930aa7",
+      "sha256": "75193d7c4425c1e52c9cf3782d3aab933383137a821ae08a1f793116d495ccc5",
       "executable": true
     },
     "plugins/postmq-session/hooks/postmq-usage-reporter.py": {
-      "sha256": "41efd181026acd78bdb212fc330e4b8a7a24bc3e9760cc6f28f9a9c6c2f73f8c",
+      "sha256": "e18dcb04a9305612bf4ff3d05598228d7717ed6f54730d70dec52e7cd4025060",
       "executable": false
     },
     "plugins/postmq-session/postmq-kit.json": {
-      "sha256": "2825968c17dec08b46f062cfbad8bcb1d8bf4e4e8db021c81f066822af1f9e72",
+      "sha256": "3d3e04a3d4a3ca5262243a69a66a7c2067f6ca75a8d4574e1cfc8ce4ab272556",
       "executable": false
     },
     "plugins/postmq-session/skills/end-session/SKILL.md": {
@@ -60,11 +60,11 @@
       "executable": false
     },
     "plugins/postmq-session/skills/start-session/SKILL.md": {
-      "sha256": "dc3dfe1f63a174b3cbd8e682d0d666d59f004bbda1837983e94a5e77c39c5dd7",
+      "sha256": "72ab65485a2ad4c36d8dc440241101399eedb3d373eab09b72bf71ccbc4d2013",
       "executable": false
     },
     "plugins/postmq-wake/.claude-plugin/plugin.json": {
-      "sha256": "1e8a368dcbe90def8aa5212838e0370ea854540bdf38523c2f4d1a5810805198",
+      "sha256": "a00fa0edc539b847e965f24a433e688243b02734f66dc0e0722e73d5707a1e22",
       "executable": false
     },
     "plugins/postmq-wake/hooks/hooks.json": {
@@ -72,15 +72,15 @@
       "executable": false
     },
     "plugins/postmq-wake/hooks/postmq-wake.py": {
-      "sha256": "b34d7ef44c4e879da6883c33958a77f1db6ee43c7190f23295c6e1e769c3e7d0",
+      "sha256": "ecc8385a28e8bd1697191c9d76147c19b993af354b568c8a61dbd5bdeee665b5",
       "executable": true
     },
     "plugins/postmq-wake/postmq-kit.json": {
-      "sha256": "a041353d8b2c0bea024cb056fd645df1553fe7dd29da4ffdd419ab1f4761bf1f",
+      "sha256": "33d6c71cf1fd8a76f1ef9185f788d5c59434549cc34929b6b397471fcc54a035",
       "executable": false
     },
     "plugins/postmq-wake/skills/wake/SKILL.md": {
-      "sha256": "de87c88b5cac87a68ad9b0c1694127c5f3bdcc9c8928207e9cde7d17a769eac2",
+      "sha256": "3481678af29c2544488053efed26c4c3676b90b81374d985565101be2a16f9e0",
       "executable": false
     }
   }
