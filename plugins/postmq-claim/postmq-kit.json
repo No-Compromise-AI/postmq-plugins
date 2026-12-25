@@ -1,9 +1,12 @@
 {
-  "kit_version": "1.16.33",
+  "kit_version": "1.17.1",
   "client": "claude-code",
   "plugin": "postmq-claim",
   "marketplace": "postmq",
   "components": {
-    "claim": "1.4.2"
-  }
+    "claim": "1.5.0"
+  },
+  "api_url": "https://api.postmq.com",
+  "mcp_url": "https://mcp.postmq.com/",
+  "dashboard_url": "https://app.postmq.com"
 }

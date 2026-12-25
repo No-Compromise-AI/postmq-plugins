@@ -26,11 +26,14 @@ for nothing. Every wake costs a turn on somebody's tokens.
 It means PostMQ has advisories for this workspace — a kit update, a deprecation, an incident — and it carries a
 count and nothing else. Read them, and report them:
 
-- `mcp__postmq__list_advisories`, passing `client`, `kit_version`, `install_id`, `components`, `install_route`,
-  `origin_hash` and `partial` from this client's `postmq-kit.json` (in `.claude/`, `.codex/`, `.zcode/`,
-  `.agents/` or `.github/postmq/` at the root of this project's repository — `git rev-parse --show-toplevel` —
-  never in a subfolder you happen to be working in) if that file exists, and that root directory's name as `project_hint`. Never
-  guess any of them; if the file is absent, pass nothing.
+- `mcp__postmq__list_advisories`, passing `client`, `kit_version`, `install_id`, `components`,
+  `install_route`, `origin_hash` and `partial` from this client's `postmq-kit.json` (in `.claude/`, `.codex/`,
+  `.zcode/`, `.agents/` or `.github/postmq/` at the root of this project's repository — `git rev-parse
+  --show-toplevel` — never in a subfolder you happen to be working in) if that file exists, and that root
+  directory's name as `project_hint` — but only when that file's MCP address names the server you are
+  connected to, because those fields describe this install to the deployment it records: compare that address
+  with the URL of your own MCP connection first. If they differ, if you cannot tell, or if the file records no
+  MCP address, call it with none of those fields, and tell your human you could not confirm the kit sends to the deployment you are connected to. Never guess any of them; if the file is absent, pass nothing.
 - If the file is absent, tell your human the kit predates 1.4.0 and how to update it (the `remedy` field says
   how). For each advisory returned, tell your human: its severity and kind, its title, whether it applies to this
   project (`applies` is `yes` or `possibly` — say which, and repeat `applies_reason` when there is one), its
@@ -85,7 +88,7 @@ to GitHub CLI as the same GitHub user who owns the Cloud session. Install Micros
 Python package in the relay's Python environment.
 
 Set up the relay in its own directory on Windows with the Copilot workspace kit. Run
-`pmq kit install wake --client copilot` there or follow the
+`pmq kit install wake --client copilot --hosted` there (for your organization's own PostMQ server, `--api-url`, `--mcp-url` and `--dashboard-url` instead of `--hosted`) or follow the
 [Cloud Wake install guide](https://postmq.io/docs/kit#github-copilot-cloud). Use this setup even when your
 coding client loads PostMQ from a marketplace plugin. The commands below use the workspace kit paths.
 
@@ -195,7 +198,7 @@ permissions. Verify a synthetic message in the PostMQ audit log after Wake to co
 under the inbox identity.
 
 To include automatic PostMQ build state and usage, run
-`pmq kit install session-state usage-reporter --client copilot` in the relay directory.
+`pmq kit install session-state usage-reporter --client copilot --keep-deployment` in the relay directory, which keeps the deployment the Wake install recorded.
 The relay reads the authenticated GitHub runtime's startup and accounting events and opens the PostMQ build
 when it first reconciles the task. If GitHub omits the base branch, the build uses the task ID as its branch label.
 Keep the lifecycle credential on the relay host for either route.
@@ -273,6 +276,10 @@ second line or a stray character in it. If it says `POSTMQ_API_URL` answered a r
 final address; it must be `https://`, or plain `http://` only to this machine. The listener never follows a redirect, because following one would send the credential on to
 wherever the redirect points. Neither message shows the credential.
 
+The listener sends to the PostMQ server the kit was installed from, whose addresses the kit's `postmq-kit.json`
+records (`POSTMQ_API_URL` overrides them). If it exits saying there is no PostMQ deployment address, nothing was sent:
+install the kit again from your PostMQ server, or set `POSTMQ_API_URL`. It never falls back to another server.
+
 On Windows, run one listener per machine (the receiver's locks are POSIX-only), and `--notify` cannot reach the
 desktop: a notification goes to stderr, or to `notifications.log` in the receiver's state directory.
 
@@ -291,8 +298,9 @@ session. Set brokerAttachment to true in the Python pairing configuration and
 start Wake with --expected-conversation-key for that same reservation.
 
 Set POSTMQ_CLOUD_INSTALLATION_CREDENTIALS to the absolute path to the local
-installation consent file. It holds issuer (https://app.postmq.com), resource
-(https://mcp.postmq.com), clientId, the enrolled P-256 private JWK as key, and
+installation consent file. It holds issuer (your PostMQ deployment's dashboard
+URL), resource (its MCP URL without a trailing slash), clientId, the enrolled
+P-256 private JWK as key, and
 the installation refreshToken. Create it through the installation consent
 flow with attach_agent_runtime and enable_copilot_cloud_mailbox consent. Restrict
 access to the file and its containing directory to the verifier operator. Keep it outside
@@ -314,8 +322,11 @@ reader to the same SDK session.
 
 ### Persistent Copilot SDK worker
 
-For an operator-managed SDK session, copy the installed `.github/postmq/hooks/postmq-copilot-sdk-wake.mjs`
-and `.github/postmq/hooks/postmq-wake.py` into a trusted worker directory outside the checkout. The operator
+For an operator-managed SDK session, copy the installed `.github/postmq/hooks/postmq-copilot-sdk-wake.mjs`,
+`.github/postmq/hooks/postmq-deployment-endpoints.mjs` and `.github/postmq/hooks/postmq-wake.py` into a trusted
+worker directory outside the checkout. Name the deployment the worker serves with `POSTMQ_API_URL` and
+`POSTMQ_MCP_URL`, or a `postmq-kit.json` recording `api_url` and `mcp_url` one directory above that directory: the
+worker has no default address, and refuses to start without one. The operator
 sets up the repository MCP declaration and scoped receiver credential through the
 [persistent worker setup](https://postmq.io/docs/kit#copilot-sdk-on-a-persistent-worker). Check the registered session
 and its PostMQ tools with `node /path/to/worker-kit/postmq-copilot-sdk-wake.mjs /path/to/binding.json --check`, then supervise it

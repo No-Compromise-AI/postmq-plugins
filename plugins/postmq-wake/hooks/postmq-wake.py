@@ -80,9 +80,11 @@ ENV
     POSTMQ_CREDENTIAL_FILE  or a file holding one (default ~/.config/postmq/credential, if it exists). Either way,
                             surrounding whitespace is trimmed and a value that still holds a character a credential
                             never contains (a line break, a space) is refused
-    POSTMQ_API_URL          REST base; default https://api.postmq.com. It must be https:// (plain http:// only to this
-                            machine), and it must not redirect: a 3xx is refused rather than followed, because
-                            following it re-sends the credential
+    POSTMQ_API_URL          REST base; otherwise the `api_url` the install stamp (postmq-kit.json, one directory above
+                            this script) records. There is no default address: with neither, nothing is sent. It must
+                            be https:// (plain http:// only to this machine) with no user name, query or fragment, and
+                            it must not redirect: a 3xx is refused rather than followed, because following it re-sends
+                            the credential
     POSTMQ_WAKE_BUDGET, POSTMQ_WAKE_BUDGET_PER_HOUR, POSTMQ_WAKE_STATE_DIR (default ~/.local/state/postmq-wake)
     POSTMQ_WAKE_ADVISORY_FLOOR_SECONDS   the least time between two critical-advisory wakes (default 3600)
     POSTMQ_WAKE_NOTIFIER=stderr   write notifications to stderr instead of the desktop (headless machines, tests)
@@ -103,6 +105,7 @@ import random
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -117,8 +120,7 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = None
 
-VERSION = "1.7.26"
-DEFAULT_API_URL = "https://api.postmq.com"
+VERSION = "1.8.1"
 EVENTS_PATH = "/v1/messages/events"
 # The server sends a keep-alive every 20 s; a read that hears nothing for this long means the connection is dead.
 READ_TIMEOUT_SECONDS = 75
@@ -152,6 +154,38 @@ class FatalStreamError(Exception):
 _SECRET = None  # the credential once credential() has accepted it, so log() can redact it
 
 
+def _credential_file_text(path):
+    """The credential file's text, stripped; "" when nothing is there; None when something is there that cannot be read
+    as one — not a regular file, unreadable, or past 64 KiB, which no credential comes near (reviews AA-02, R26-02). A
+    regular file only, opened without blocking: a pipe with no writer would stall the open, a device the read. Bytes
+    that are not UTF-8 are kept as U+FFFD, so the format check names them. The session-start script reads only a
+    regular file too."""
+    try:
+        # Binary on Windows, where text mode ends a read at a Ctrl-Z and the file would read as empty (review AC-03).
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError:
+        return ""
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks, size = [], 0
+        while size <= 65536:
+            chunk = os.read(fd, 65537 - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if size > 65536:
+        return None
+    return b"".join(chunks).decode("utf-8", "replace").strip()
+
+
 def credential() -> str:
     """The credential, checked before it goes near a header. http.client refuses a header value holding a line break
     and raises an error whose message is the WHOLE value, so an unchecked second line in the credential file would
@@ -162,11 +196,10 @@ def credential() -> str:
     value = os.environ.get("POSTMQ_CREDENTIAL", "").strip()
     if not value:
         source = os.environ.get("POSTMQ_CREDENTIAL_FILE") or os.path.expanduser("~/.config/postmq/credential")
-        try:
-            with open(source, "r", encoding="utf-8") as handle:
-                value = handle.read().strip()
-        except OSError:
-            value = ""
+        value = _credential_file_text(source)
+        if value is None:
+            raise FatalStreamError(f"The credential file {source} is there but is not a regular file this user can read, "
+                                   "or is larger than any credential. Nothing was sent.")
     if not value:
         raise FatalStreamError(
             "No PostMQ credential. Set POSTMQ_CREDENTIAL (or put one in ~/.config/postmq/credential): a credential "
@@ -180,36 +213,214 @@ def credential() -> str:
     return value
 
 
-def api_url() -> str:
-    """The REST base, refused unless the credential would cross the network encrypted: https://, or plain http:// to
-    this machine only (local development). The URL is not echoed — it is the operator's to write and can carry userinfo.
-    Backlog 01a176da-288d."""
-    # Stripped first: urlsplit ignores surrounding whitespace, so an unstripped value could pass the checks below
-    # as one URL and be sent as another (a fresh-context review found the opener choice fooled that way).
-    url = (os.environ.get("POSTMQ_API_URL") or DEFAULT_API_URL).strip().rstrip("/")
+# ── the deployment endpoint (GitHub #1546, WS7) ───────────────────────────────────────────────────────────────────────
+# One contract in every kit script, held by tools/tests/postmq-endpoints: an address comes from its environment
+# variable, then from the install stamp beside the kit's scripts, and otherwise the script refuses and sends nothing.
+# There is no default address. A default was how a machine missing one variable carried its credential, and whatever
+# it sent with it, to PostMQ's hosted service when the credential was issued by another deployment.
+
+ENDPOINT_VARIABLES = {"api": "POSTMQ_API_URL", "mcp": "POSTMQ_MCP_URL", "dashboard": "POSTMQ_DASHBOARD_URL"}
+ENDPOINT_FIELDS = {"api": "api_url", "mcp": "mcp_url", "dashboard": "dashboard_url"}
+ENDPOINT_STAMP_MAX_BYTES = 64 * 1024
+# Trimmed of ASCII whitespace only, as the shell reader trims ([[:space:]]): str.strip() would also take Unicode
+# spaces, and the readers would then disagree about a padded value (review R4-02).
+ENDPOINT_SPACE = " \t\r\n\f\v"
+_ENDPOINT_AUTHORITY = re.compile(r"^(?P<host>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*|\[[0-9A-Fa-f:.]+\])(?::(?P<port>[0-9]{1,5}))?$")
+_ENDPOINT_PATH = re.compile(r"^[A-Za-z0-9._~/-]*$")
+_ENDPOINT_IPV4 = re.compile(r"^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$")
+
+
+def endpoint_stamp_path() -> str:
+    """The stamp an address is read from: `postmq-kit.json` one directory above this script, where every install route
+    puts it (`.claude/`, `.codex/`, `.zcode/`, `.agents/`, `.github/postmq/`, or a plugin's root, written by the
+    marketplace that built the plugin). Never the working directory's, so a repository cannot choose where a plugin
+    sends the credential."""
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "postmq-kit.json")
+
+
+def deployment_url(kind: str, _snapshot=None, _environ=None) -> str:
+    """The checked `kind` address ("api", "mcp" or "dashboard"). Raises FatalStreamError, having sent nothing, when there is
+    none or the credential may not go to it. The API and dashboard come back without a trailing slash; the MCP
+    endpoint exactly as written, because its path is part of it. `_environ` is the environment its variable is read
+    from: unpinned_environment() asks what the user's variables and the stamp give now, not this process's pin."""
+    variable = ENDPOINT_VARIABLES[kind]
+    value = ((os.environ if _environ is None else _environ).get(variable) or "").strip(ENDPOINT_SPACE)
+    source = variable
+    if not value:
+        path = endpoint_stamp_path()
+        field = ENDPOINT_FIELDS[kind]
+        value, problem = _stamp_endpoint(path, field, _snapshot)
+        if value is None:
+            raise FatalStreamError(
+                f"No PostMQ deployment address: {variable} is not set and {problem}. Install the PostMQ kit again from "
+                f"your PostMQ server, which records its addresses in postmq-kit.json, or set {variable}. Nothing was "
+                "sent.")
+        source = f"the {field} in {path}"
+    checked = _checked_endpoint(value, source)
+    return checked if kind == "mcp" else checked.rstrip("/")
+
+
+def deployment_urls(*kinds: str) -> dict:
+    """Several checked addresses from ONE reading of the stamp (review N-03): read field by field, a stamp replaced
+    between two reads would pair one deployment's API with another's MCP endpoint, and a credential meant for one
+    would go to the other. Raises as deployment_url does, having sent nothing."""
+    snapshot = {}
+    return {kind: deployment_url(kind, snapshot) for kind in kinds}
+
+
+def _read_stamp(path: str):
+    """(the stamp's bytes, read bounded, None), or (None, why they cannot be read)."""
     try:
-        parts = urllib.parse.urlsplit(url)
-        host = (parts.hostname or "").lower()
-    except ValueError:
-        parts, host = None, ""
-    if parts is not None and parts.scheme == "https" and host:
-        return url
-    if parts is not None and parts.scheme == "http" and _is_this_machine(host):
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None, f"{path} is not a regular file"
+        with open(path, "rb") as handle:
+            return handle.read(ENDPOINT_STAMP_MAX_BYTES + 1), None
+    except FileNotFoundError:
+        return None, f"there is no {path}"
+    except OSError:
+        return None, f"{path} could not be read"
+
+
+def _refuse_json_constant(name):
+    """NaN, Infinity and -Infinity are not JSON. Python's json accepts them; JSON.parse and .NET refuse them, so a stamp
+    holding one is refused here too rather than read by some readers only (review H-05)."""
+    raise ValueError(f"{name} is not JSON")
+
+
+def _stamp_endpoint(path: str, field: str, snapshot=None):
+    """(the recorded address, None), or (None, why there is none). The stamp must be a regular file (not a link) no
+    bigger than any stamp, and the address must be written the way EVERY kit reader reads it, the session-start hook's
+    flat-text reader included: the field once, literally, at the top level, with a plain value, in a stamp that uses no
+    \\u escape. Anything else is refused rather than read two ways (reviews R2-02 and Gemini R2-01). A `snapshot` dict
+    keeps the first reading of the stamp and serves every later field from it (review N-03)."""
+    if snapshot is not None and path in snapshot:
+        raw, problem = snapshot[path]
+    else:
+        raw, problem = _read_stamp(path)
+        if snapshot is not None:
+            snapshot[path] = (raw, problem)
+    if raw is None:
+        return None, problem
+    if len(raw) > ENDPOINT_STAMP_MAX_BYTES:
+        return None, f"{path} is larger than any stamp"
+    try:
+        text = raw.decode("utf-8")
+        stamp = json.loads(text, parse_constant=_refuse_json_constant)
+    except (ValueError, RecursionError):
+        return None, f"{path} is not a JSON stamp"
+    if "\\u" in text:
+        return None, f"{path} uses a \\u escape, which no stamp needs and not every kit reader can read"
+    if len(re.findall('"' + re.escape(field) + r'"\s*:', text)) > 1:
+        return None, f"{path} names {field} more than once"
+    value = stamp.get(field) if isinstance(stamp, dict) else None
+    if not isinstance(value, str) or not value.strip(ENDPOINT_SPACE):
+        return None, f"{path} records no {field}"
+    if re.search('"' + re.escape(field) + r'"\s*:\s*"' + re.escape(value) + '"', text) is None:
+        return None, f"{path} writes {field} with an escape, which not every kit reader reads the same way"
+    return value.strip(ENDPOINT_SPACE), None
+
+
+def _checked_endpoint(url: str, source: str) -> str:
+    """https://, or plain http:// to this machine only, so the credential never crosses the network in clear; and plain
+    ASCII with a host name or a valid bracketed IPv6 literal, a port from 1 to 65535, a path of plain characters with
+    no `.` or `..` segment, and no user name, query or fragment, so the address is exactly the one it reads as. The
+    same rule, case for case, as every other kit reader (tools/tests/postmq-endpoints). The address is not echoed: it
+    is the operator's to write. Backlog 01a176da-288d."""
+    scheme, separator, rest = url.partition("://")
+    authority, slash, path = rest.partition("/")
+    match = _ENDPOINT_AUTHORITY.fullmatch(authority)
+    host = match.group("host") if match else ""
+    port = match.group("port") if match else None
+    plain = (bool(separator) and url.isascii() and url.isprintable() and " " not in url
+             and scheme in ("https", "http") and match is not None
+             and (port is None or 1 <= int(port) <= 65535)
+             and _ENDPOINT_PATH.fullmatch(slash + path) is not None
+             and not any(segment in (".", "..") for segment in path.split("/"))
+             and (not host.startswith("[") or _ipv6_literal(host) is not None)
+             and _endpoint_numeric_host(host))
+    if plain and (scheme == "https" or _endpoint_loopback(host)):
         return url
     raise FatalStreamError(
-        "POSTMQ_API_URL must be an https:// address (plain http:// is allowed only to localhost or a loopback "
-        "address), because the credential would otherwise cross the network unencrypted. Nothing was sent.")
+        f"{source} must be an https:// address (plain http:// is allowed only to localhost or a loopback address), "
+        "with no user name, query or fragment, because the credential would otherwise cross the network unencrypted "
+        "or go somewhere other than the address it reads as. Nothing was sent.")
 
 
-def _is_this_machine(host: str) -> bool:
-    """A loopback ADDRESS, or `localhost` / a `.localhost` name (RFC 6761). Never a prefix test on the text: a
-    hostname such as `127.0.0.1.example.com` is somebody else's machine."""
-    if host == "localhost" or host.endswith(".localhost"):
-        return True
+def _ipv6_literal(host: str):
     try:
-        return ipaddress.ip_address(host).is_loopback
+        return ipaddress.IPv6Address(host[1:-1])
     except ValueError:
-        return False
+        return None
+
+
+def _endpoint_loopback(host: str) -> bool:
+    """localhost in any case, 127.x.y.z written as four decimal octets, or [::1]. Not a `.localhost` name: whether one
+    reaches this machine is up to the resolver, which may ask DNS, and a plain http:// request carries the credential
+    in clear (review H-02)."""
+    lowered = host.lower()
+    if lowered == "localhost":
+        return True
+    if lowered.startswith("["):
+        literal = _ipv6_literal(lowered)
+        return literal == ipaddress.IPv6Address("::1")  # exactly ::1, however written; not a mapped IPv4
+    return (_ENDPOINT_IPV4.fullmatch(lowered) is not None and lowered.split(".")[0] == "127"
+            and all(int(octet) <= 255 for octet in lowered.split(".")))
+
+
+def _endpoint_numeric_host(host: str) -> bool:
+    """A host whose last label is a number (decimal, or 0x hex) is an IPv4 address to every URL parser, so it must be a
+    canonical one: four decimal octets with no leading zero, each at most 255. Anything else would be read differently
+    by different parsers (Node rejects it; others read 127.010.0.1 as octal)."""
+    last = host.lower().rsplit(".", 1)[-1]
+    if host.startswith("[") or not re.fullmatch(r"[0-9]+|0x[0-9a-f]*", last):
+        return True
+    return _ENDPOINT_IPV4.fullmatch(host) is not None and all(int(octet) <= 255 for octet in host.split("."))
+
+
+def api_url() -> str:
+    """The REST base: POSTMQ_API_URL, else the install stamp's api_url, else a refusal that sends nothing. Stripped
+    before it is checked, so a value cannot pass the checks as one URL and be sent as another (a fresh-context review
+    found the opener choice fooled that way by surrounding whitespace)."""
+    return deployment_url("api")
+
+
+_PINNED_OVER = {}
+
+
+def pin_deployment(*kinds: str) -> str:
+    """Resolves the API address — or every kind named, from one reading of the stamp (review N-03) — now, and makes them
+    this process's for good (reviews K-01, R12-01, L-01, M-02). An entry point calls this where it checks its
+    addresses, so every later resolution in the process — the first request after setup, a reconnect, a relay's next
+    receiver — gets them, never ones a stamp changed in the meantime names. The variables outrank the stamp and
+    nothing here replaces them. A child the entry point starts for itself gets unpinned_environment(). Returns the API
+    address, or the first kind named."""
+    addresses = deployment_urls(*(kinds or ("api",)))
+    for kind, url in addresses.items():
+        variable = ENDPOINT_VARIABLES[kind]
+        _PINNED_OVER.setdefault(variable, os.environ.get(variable))
+        os.environ[variable] = url
+    return next(iter(addresses.values()))
+
+
+def _address_from_stamp(variable: str) -> bool:
+    """Whether this process's `variable` address came from the stamp: pinned here over a value the user had not set,
+    or not set at all. One the user set is theirs (review W-05)."""
+    if variable in _PINNED_OVER:
+        return not (_PINNED_OVER[variable] or "").strip(ENDPOINT_SPACE)
+    return not (os.environ.get(variable) or "").strip(ENDPOINT_SPACE)
+
+
+def unpinned_environment() -> dict:
+    """This process's environment as the user set it, without the addresses pin_deployment wrote (review R14-01): a
+    child such as the agent `feed` starts resolves its own addresses and reports where each came from, and would
+    otherwise name a variable the user never set as the source."""
+    environment = dict(os.environ)
+    for variable, before in _PINNED_OVER.items():
+        if before is None:
+            environment.pop(variable, None)
+        else:
+            environment[variable] = before
+    return environment
 
 
 def state_dir() -> str:
@@ -304,24 +515,35 @@ def stamp_path():
     return os.path.join(here, STAMP_NAME)
 
 
-def stamp_hints(client=None) -> dict:
+def stamp_hints(client=None, deployment=None) -> dict:
     """The stream parameters this project's stamp supports: `kit_version` and `components`, each only when it reads as
-    the server's grammar, so a stamp can sharpen what wakes this copy and never stop the stream (backlog 977c)."""
+    the server's grammar, so a stamp can sharpen what wakes this copy and never stop the stream (backlog 977c).
+
+    `deployment` is the API address this receiver took from the stamp. An install's details go only to the deployment
+    that install records (review W-05): a stamp that now records another — a reinstall while the receiver runs — gives
+    no hints. With the address set in POSTMQ_API_URL the user chose where they go, and it is None."""
     path = stamp_path()
     if not path:
         return {}
+    # One bounded read for the hints and for the address they are checked against (review Y-03).
+    raw, _problem = _read_stamp(path)
+    if raw is None or len(raw) > STAMP_MAX_BYTES:
+        return {}
     try:
-        if os.path.getsize(path) > STAMP_MAX_BYTES:
-            return {}
-        with open(path, "r", encoding="utf-8") as handle:
-            stamp = json.load(handle)
-    except (OSError, ValueError):
+        stamp = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
         return {}
     if not isinstance(stamp, dict):
         return {}
     # Another client's stamp says nothing about this copy.
     if client and isinstance(stamp.get("client"), str) and stamp["client"] != client:
         return {}
+    if deployment is not None:
+        # Read as every endpoint reader reads it, from those same bytes: a stamp that names its address twice, or any way
+        # a reader would refuse, establishes no deployment for its details (review Y-03).
+        recorded, _problem = _stamp_endpoint(path, "api_url", {path: (raw, None)})
+        if recorded is None or recorded.rstrip("/") != deployment.rstrip("/"):
+            return {}
     hints = {}
     kit = stamp.get("kit_version")
     # A partial stamp names the kit the installer was writing, not the one it holds (backlog b348), so a kit-level
@@ -339,10 +561,11 @@ def stamp_hints(client=None) -> dict:
     return hints
 
 
-def frames(last_event_id=None, client=None, hints=None):
+def frames(last_event_id=None, client=None, hints=None, base=None, secret=None):
     """Yields (event, id, data) from one connection until it ends. Raises FatalStreamError on a refusal, and
-    StampHintsRefused when the server refuses the stamp versions it was sent."""
-    base = api_url()
+    StampHintsRefused when the server refuses the stamp versions it was sent. `base` and `secret` are the deployment and
+    the credential a long-running caller holds for its life; without them each is resolved now."""
+    base = base or api_url()
     url = base + EVENTS_PATH
     params = {}
     if client:
@@ -352,7 +575,7 @@ def frames(last_event_id=None, client=None, hints=None):
     if params:
         url += "?" + urllib.parse.urlencode(params)
     request = urllib.request.Request(url, headers={
-        "Authorization": "Bearer " + credential(),
+        "Authorization": "Bearer " + (secret or credential()),
         "Accept": "text/event-stream",
         "User-Agent": "postmq-wake/" + VERSION,
     })
@@ -372,7 +595,7 @@ def frames(last_event_id=None, client=None, hints=None):
             # put text of its choosing in the log, and parsing it can itself raise. Fatal rather than retried: a URL
             # that redirects is a configuration fault, and retrying it would only hammer it.
             raise FatalStreamError(
-                f"{api_url()} answered HTTP {error.code} redirect, which the receiver refuses: following it re-sends "
+                f"{base} answered HTTP {error.code} redirect, which the receiver refuses: following it re-sends "
                 "the credential. Point POSTMQ_API_URL at the final address.")
         if error.code == 400 and hints:
             # The status only: in `rewake` this line reaches the model as hook feedback, and a response's text never
@@ -421,7 +644,7 @@ def frames(last_event_id=None, client=None, hints=None):
                 data.append(value)
 
 
-def inbox_events(told_cursor=None, stop=None, client=None):
+def inbox_events(told_cursor=None, stop=None, client=None, secret=None):
     """
     Yields ("wake" | "state" | "advisory", body, cursor) for as long as `stop()` is false, reconnecting on its own
     with jittered back-off. "wake" means something leasable is waiting that the agent has not been told about;
@@ -432,14 +655,31 @@ def inbox_events(told_cursor=None, stop=None, client=None):
     cursor = told_cursor
     failures = 0
     refused = None
+    # One deployment for the receiver's life (review K-01): the credential it holds was issued by this one. A stamp
+    # changed while it runs — a checkout, a reinstall — must not carry that credential to another deployment on the next
+    # reconnect, so a changed address stops the receiver, sending nothing there, and says how to move.
+    pinned = api_url()
+    # Whether that address came from the stamp, so the install details sent with it must be that stamp's (W-05).
+    from_stamp = _address_from_stamp("POSTMQ_API_URL")
+    # And one credential with it (review Q-01): read again on every connection, a credential file switched to another
+    # deployment's while the receiver ran went to the pinned one. A caller that holds one — keyed to a lock, checked
+    # before it started an agent — passes it; otherwise it is read here, once.
+    held = secret or credential()
     while stop is None or not stop():
         try:
+            # What the user's variables and the stamp give now, not this process's pin of them (review AP-03): pinned, the
+            # variable always matched, and a stamp changed to another deployment went unseen on every reconnect.
+            now = deployment_url("api", _environ=unpinned_environment())
+            if now != pinned:
+                raise FatalStreamError(
+                    f"the deployment address changed from {pinned} to {now} while this receiver ran; nothing was sent "
+                    "to the new one. Restart the receiver to use it, with the credential that deployment issued.")
             # Read on every connection, so a kit updated while this receiver runs is described by the next one — and
             # a set the server refused is sent again only once the stamp says something different.
-            hints = stamp_hints(client)
+            hints = stamp_hints(client, pinned if from_stamp else None)
             if hints == refused:
                 hints = {}
-            for event, event_id, body in frames(cursor, client, hints):
+            for event, event_id, body in frames(cursor, client, hints, base=pinned, secret=held):
                 failures = 0
                 # Checked BEFORE anything is yielded: a waiter that has been superseded or has run out of time must
                 # leave without acting on the event in hand, or a session could be woken twice for one message.
@@ -517,7 +757,7 @@ def _retry_after_seconds(value):
     return seconds if math.isfinite(seconds) and seconds >= 0 else None
 
 
-def pump(told_cursor=None, stop=None, client=None):
+def pump(told_cursor=None, stop=None, client=None, secret=None):
     """
     Reads the stream on its own thread into a queue of ("event", kind, body, cursor) / ("fatal", error, ...) /
     ("end", ...) items, so a caller can wait on it WITH a timeout. Reading inline could not: a quiet stream yields
@@ -529,7 +769,8 @@ def pump(told_cursor=None, stop=None, client=None):
     def run():
         try:
             for item in inbox_events(told_cursor=told_cursor,
-                                     stop=lambda: done.is_set() or (stop is not None and stop()), client=client):
+                                     stop=lambda: done.is_set() or (stop is not None and stop()), client=client,
+                                     secret=secret):
                 events.put(("event",) + item)
         except FatalStreamError as error:
             events.put(("fatal", error, None, None))
@@ -542,7 +783,7 @@ def pump(told_cursor=None, stop=None, client=None):
     return events, done
 
 
-def coalesced_wakes(correlation=None, coalesce=2.0, stop=None, client=None, *, told_cursor=None):
+def coalesced_wakes(correlation=None, coalesce=2.0, stop=None, client=None, *, told_cursor=None, secret=None):
     """
     Yields ("wake", body, cursor) once per burst of wakes, and ("advisory", body, None) for each advisory event.
     Wakes that arrive while a burst is being collected are folded in (the newest matching state wins), and a burst
@@ -550,7 +791,7 @@ def coalesced_wakes(correlation=None, coalesce=2.0, stop=None, client=None, *, t
     never coalesced and never filtered by correlation — it belongs to no conversation; one that arrives mid-burst is
     yielded just BEFORE the burst's wake, so a pointer it leaves can ride that wake.
     """
-    events, done = pump(told_cursor=told_cursor, stop=stop, client=client)
+    events, done = pump(told_cursor=told_cursor, stop=stop, client=client, secret=secret)
     ended = False
     try:
         while not ended and (stop is None or not stop()):
@@ -1217,7 +1458,12 @@ def cmd_feed(args) -> int:
         return EXIT_CONFIG
     budget = int(os.environ.get("POSTMQ_WAKE_BUDGET_PER_HOUR", "12"))
     shape = args.shape if args.shape != "auto" else feed_shape_for(args.command)
-    child = subprocess.Popen(args.command, stdin=subprocess.PIPE)
+    # The address and the credential before the agent starts (Gemini review R2-04): with neither, the refusal reaches
+    # main()'s FatalStreamError handler and no agent is left running without a feed.
+    pin_deployment()  # the address checked here is the one the receiver below connects to (review M-02)
+    held = credential()  # and the credential checked here is the one it sends (review Q-01)
+    # The agent resolves its own addresses, as it did before the pin, and its hooks say where each came from (R14-01).
+    child = subprocess.Popen(args.command, stdin=subprocess.PIPE, env=unpinned_environment())
     turns = []
     stopping = {"now": False}
 
@@ -1230,7 +1476,7 @@ def cmd_feed(args) -> int:
     signal.signal(signal.SIGTERM, on_signal)
     try:
         for kind, body, _cursor in coalesced_wakes(
-                args.correlation, args.coalesce, stop=lambda: stopping["now"] or child.poll() is not None):
+                args.correlation, args.coalesce, stop=lambda: stopping["now"] or child.poll() is not None, secret=held):
             if kind != "wake":
                 continue  # an unattended agent is told of advisories when it next calls a PostMQ tool, never woken
             now = time.monotonic()
