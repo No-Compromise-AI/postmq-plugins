@@ -1,10 +1,13 @@
 {
-  "kit_version": "1.16.33",
+  "kit_version": "1.18.0",
   "client": "claude-code",
   "plugin": "postmq-session",
   "marketplace": "postmq",
   "components": {
-    "session-state": "1.9.5",
-    "usage-reporter": "1.6.0"
-  }
+    "session-state": "1.10.2",
+    "usage-reporter": "1.7.2"
+  },
+  "api_url": "https://api.postmq.com",
+  "mcp_url": "https://mcp.postmq.com/",
+  "dashboard_url": "https://app.postmq.com"
 }

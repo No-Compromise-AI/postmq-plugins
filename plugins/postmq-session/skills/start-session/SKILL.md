@@ -39,13 +39,34 @@ If you pivot mid-session to unrelated work, that is a new session — run this a
 
    Then hear what PostMQ has to tell this project:
 
-   - `mcp__postmq__list_advisories`, passing `client`, `kit_version`, `install_id`, `components`, `install_route`,
-     `origin_hash` and `partial` from this client's `postmq-kit.json` (in `.claude/`, `.codex/`, `.zcode/`,
-     `.agents/` or `.github/postmq/` at the root of this project's repository — `git rev-parse --show-toplevel` —
-     never in a subfolder you happen to be working in) if that file exists, and that root directory's name as `project_hint`. Never
-     guess any of them; if the file is absent, pass nothing.
-   - If the file is absent, tell your human the kit predates 1.4.0 and how to update it (the `remedy` field says
-     how). For each advisory returned, tell your human: its severity and kind, its title, whether it applies to this
+   - `mcp__postmq__list_advisories`, passing `client`, `kit_version`, `install_id`, `components`,
+     `install_route`, `origin_hash` and `partial` from this client's `postmq-kit.json` (in `.claude/`,
+     `.codex/`, `.zcode/`, `.agents/` or `.github/postmq/` at the root of this project's repository — `git
+     rev-parse --show-toplevel` — never in a subfolder you happen to be working in) if that file exists, and
+     that root directory's name as `project_hint` — but only when the session-start block says to. Its `==
+     PostMQ kit ==` section ends with a `list_advisories:` line, decided by the script that knows where
+     this kit's MCP calls go and which install the file describes (on Antigravity no hook prints that block:
+     run `.agents/tools/postmq-session-start.sh` from the repository root first, if it is installed, as the
+     start-session skill's step 3 says):
+     - `send this project's install details (install_id <id>, install_route <route>, stamp MCP <stamp
+       address>) to <address>`: pass them when `<address>` is the same endpoint as your own MCP connection —
+       the same scheme, host, port and path, where an empty path is `/` and `/mcp` is not `/mcp/` — and the
+       file's `install_id`, `install_route` and `mcp_url` are still `<id>`, `<route>` (`none`: the file has no
+       `install_route`) and `<stamp address>`. Otherwise pass none;
+     - `send no install details — <reason>`: pass none.
+     When you pass none, tell your human in one line why, unless the line says that is expected. When the
+     session-start block is no longer in front of you, pass none, and tell your human you could not confirm the
+     kit sends to the deployment you are connected to. When it is in front of you and its `== PostMQ kit ==`
+     section names session-state older than 1.10.2, which prints no `list_advisories:` line, or this project
+     has no session-start script for your client and no PostMQ plugin (Wake installed alone), pass them only
+     when that file's `mcp_url` is the same endpoint as your own MCP connection. Otherwise — a newer
+     session-state's block without the line, cut off, say — pass none, and tell your human the same. Never guess any of them; if the file is absent, pass nothing.
+   - If the file is absent, say nothing about the kit's age unless this session's start printed a `== PostMQ
+     session protocol ==` block with no `== PostMQ kit ==` section: that is a kit from before 1.4.0, so tell
+     your human so and how to update it (the `remedy` field says how). A plugin writes no file outside a git
+     repository, in your home directory or through a linked `.claude`, so an absent file alone says nothing
+     about the kit's age.
+   - For each advisory returned, tell your human: its severity and kind, its title, whether it applies to this
      project (`applies` is `yes` or `possibly` — say which, and repeat `applies_reason` when there is one), its
      `remedy` if any, its link as a bare URL, and its text, quoted verbatim in a code block under the label "From
      PostMQ". If `receipt.acknowledged_at` is set, someone in this workspace has already acknowledged it: one line,
@@ -87,11 +108,36 @@ If you pivot mid-session to unrelated work, that is a new session — run this a
    The block's `== PostMQ kit ==` section names the kit versions installed in this project. The
    PostMQ server names the current ones in the instructions it sends when it connects — where your
    client shows you those (Claude Code and Antigravity do; Codex and ZCode do not), compare against
-   them. Otherwise read <https://postmq.io/kit/manifest.json> (also available at
-   <https://postmq.com/kit/manifest.json>) if you can, and if you cannot, say in one line that you could not check rather than calling the kit current. If an installed component
+   them. Otherwise read the `postmq://kit/manifest.json` resource from the PostMQ server you are
+   connected to (its `kit_version` and each component's `version`) — never a copy from anywhere
+   else, because the server this project uses may be your organization's own, not PostMQ's hosted
+   service. If you cannot read it, say in one line that you could not check rather than calling the
+   kit current. If an installed component
    is older, or the installed version is unknown, **tell the user** that this project's PostMQ kit is
    out of date and offer to update it — then carry on with the session. Updating is the user's call,
    not yours: it rewrites files in their project, and some of those files may hold their own edits.
+
+   Its `deployment:` line names the PostMQ API server the kit's scripts send to, and where that address
+   came from. `none` there means no API address is recorded, so Wake, resource claims and this check
+   send nothing. `refused` means this check refused it and sent nothing; the other scripts hold a
+   stamp to rules that differ slightly from this check's, so do not tell the user they send nothing.
+   The usage reporter sends to the `deployment MCP:` address when one is named. When the `deployment:`
+   or the `deployment MCP:` line says `none` or `refused`, tell the user, and offer the repair that fits:
+   - `refused — the address in POSTMQ_…`: that variable holds an address this check refused; correct or
+     unset it;
+   - `none — POSTMQ_… is not set`: set that variable, or record a deployment — under a plugin (the kit
+     block names a `Claude Code plugin` or a `VS Code Copilot plugin`), by updating or reinstalling the
+     plugin through its marketplace as the kit block says; otherwise by offering to record the server you
+     are connected to by installing the kit again (the manifest's `stamp` says how);
+   - any other `refused` line, where the stamp itself was refused: under a plugin, reinstall the plugin
+     through its marketplace as the kit block says; otherwise, offer to install the kit again.
+   Never offer to install the kit into the project beside a plugin: that wires every hook a second time.
+   A line that names an address needs no repair.
+   When a `deployment MCP:` line names an address, compare it with the URL of your own MCP connection to
+   PostMQ. If they name different servers, tell the user in one line that this project's kit sends to
+   a different PostMQ deployment than the one you are connected to — a kit installed from another
+   organization's server or marketplace would carry their credential there — and leave the choice
+   to them.
 
    The `== PostMQ advisories ==` section is a count, never the advisories themselves, and the
    `list_advisories` call in step 2 is what you report from. `not checked` means the script could not ask

@@ -13,7 +13,7 @@ no dollars — PostMQ records tokens, and per-model price tables are not somethi
 the product owns.
 
 WIRING
-    `pmq kit install` (or the files and steps on https://postmq.com/kit) puts this file where your
+    `pmq kit install` (or the kit your PostMQ server serves at postmq://kit/) puts this file where your
     client runs hooks from and merges its settings block for you. If you wire it by hand, in a
     Claude Code project that is `.claude/hooks/postmq-usage-reporter.py` plus this entry in
     `.claude/settings.json`:
@@ -72,11 +72,13 @@ ENV
                              Surrounding whitespace is trimmed; a value that
                              still holds a character a credential never
                              contains (a line break, a space) is refused
-    POSTMQ_MCP_URL           MCP Streamable-HTTP endpoint; default https://mcp.postmq.com/
-    POSTMQ_API_URL           REST base (e.g. https://api.postmq.com); used only with --rest.
-                             Both must be https:// (plain http:// only to this machine), and
-                             neither may redirect: a 3xx is refused rather than followed,
-                             because following it re-sends the credential
+    POSTMQ_MCP_URL           MCP Streamable-HTTP endpoint; otherwise the `mcp_url` the install
+                             stamp (postmq-kit.json, one directory above this script) records.
+    POSTMQ_API_URL           REST base, used only with --rest; otherwise the stamp's `api_url`.
+                             There is no default address: with neither, nothing is sent. Both
+                             must be https:// (plain http:// only to this machine) with no user
+                             name, query or fragment, and neither may redirect: a 3xx is refused
+                             rather than followed, because following it re-sends the credential
     POSTMQ_BUILD_SESSION_ID  override the state-file lookup (and never split: one attribution)
     POSTMQ_REPORT_DEADLINE_SECONDS
                              the whole run's wall-clock limit, transcript read and every
@@ -139,6 +141,7 @@ import json
 import math
 import os
 import re
+import stat
 import sqlite3
 import subprocess
 import sys
@@ -149,14 +152,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-REPORTER_VERSION = "1.6.0"
+REPORTER_VERSION = "1.7.2"
 AGENT = "claude-code"
 AGENT_CODEX = "codex"
 AGENT_ZCODE = "zcode"
 AGENT_ANTIGRAVITY = "antigravity"
 AGENT_COPILOT = "copilot"
 TOOL_NAME = "record_build_session_usage"
-DEFAULT_MCP_URL = "https://mcp.postmq.com/"
 REST_ROUTE = "/v1/usage"
 STATE_PREFIX = "active-build-session-"
 LOG_PREFIX = "[postmq-usage-reporter]"
@@ -241,30 +243,42 @@ def _plain_text(value: str, limit: int):
     return text
 
 
-def kit_stamp_fields(project: str) -> dict:
+def kit_stamp_fields(project: str, records=None) -> dict:
     """The stamp's fields as tool arguments, each one checked; {} when there is no stamp or it is not one.
 
     NOTHING here may cost the usage report, which is why every failure — not only the I/O and parse errors one
     expects — reads as "no stamp": a valid 3 KB stamp of nested arrays raises RecursionError from json.loads on
     Python 3.9, and that escaped to the caller and dropped the report. (Found by Codex.)"""
     try:
-        return _kit_stamp_fields(project)
+        return _kit_stamp_fields(project, records)
     except Exception:  # noqa: BLE001 — the report outranks the stamp, whatever went wrong reading it
         return {}
 
 
-def _kit_stamp_fields(project: str) -> dict:
+def _kit_stamp_fields(project: str, records=None) -> dict:
+    """`records` is (field, address): the deployment the report goes to, taken from a stamp. An install's details go
+    only to the deployment that install records (review W-05), so a stamp recording another gives none."""
     path = kit_stamp_path(project)
+    # Read as every endpoint reader reads a stamp — a regular file, not a link, bounded — once, for the fields and the
+    # address that binds them alike (reviews Y-03, R24-01).
+    raw, _problem = _read_stamp(path)
+    if raw is None or len(raw) > 65536:
+        return {}
     try:
-        with open(path, "rb") as f:
-            raw = f.read(65537)
-        if len(raw) > 65536:
-            return {}
         stamp = json.loads(raw.decode("utf-8"))
-    except (OSError, ValueError):
+    except ValueError:
         return {}
     if not isinstance(stamp, dict):
         return {}
+    if records is not None:
+        field, address = records
+        # Read as every endpoint reader reads it, from the same bytes as the fields: a stamp that names its address
+        # twice, or any way a reader would refuse, establishes no deployment for its details (review Y-03).
+        recorded, _problem = _stamp_endpoint(path, field, {path: (raw, None)})
+        # The MCP endpoint is compared exactly, as it is sent: its path is part of it, and /mcp and /mcp/ may be
+        # different services. The REST base is compared without trailing slashes, as it is sent (review X-04).
+        if recorded is None or (recorded != address if field == "mcp_url" else recorded.rstrip("/") != address.rstrip("/")):
+            return {}
     fields = {}
     version = stamp.get("kit_version")
     if isinstance(version, str) and _DOTTED.match(version) and len(version) <= 32:
@@ -1818,9 +1832,16 @@ def aggregate_by_build_session(transcript_path: str, boundaries: list, agent: st
         groups[_boundary_owner(snap.get("timestamp"), boundaries)][key] = snap
     if unowned:
         _log(f"Excluded {unowned} Copilot model calls before the first PostMQ build session.")
+    # Calls are owned by their wall-clock time. In sequence order a Copilot transcript's times only move forward unless
+    # the clock was set back, and then a call can fall into an earlier boundary's interval: whoever reads the split
+    # must know (review BF5-04).
+    times = [_epoch(snapshots[sequence]["timestamp"]) for sequence in sorted(snapshots)] if agent == AGENT_COPILOT else []
+    ran_back = any(later is not None and earlier is not None and later < earlier for earlier, later in zip(times, times[1:]))
     out = {}
     for bsid in order:
         tot = _empty_total()
+        if ran_back:
+            tot["_clock_ran_back"] = True
         if not readable:
             tot["_unreadable"] = True
         _fold(groups[bsid], tot)
@@ -2089,36 +2110,260 @@ def _epoch(ts) -> float | None:
         return None
 
 
+def _boundary_log(state_dir: str | None, names):
+    """(the path, its lines) of the boundary log, from the directory the POINTER was found in, under
+    the first name that has one; (None, []) when there is none; and (the path, None) when one is there
+    but cannot be read, which is not the same as none (review BF2-02)."""
+    if not state_dir:
+        return None, []
+    for name in names:
+        path = os.path.join(state_dir, BOUNDARY_PREFIX + name)
+        try:
+            # Without blocking, and a regular file only: the Copilot hook reads this outside the report's
+            # deadline, and a named pipe there would hold it until Copilot ended it (review BF15-01). Binary
+            # on Windows, where text mode ends a read at a Ctrl-Z (review AC-03).
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            # Deliberately not the next name's log: one that is there and cannot be read may bind builds
+            # elsewhere, so the search stops, failing closed (reviews BF2-02, RB3-02).
+            return path, None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return path, None  # there, and not a log: unreadable, failing closed like any other
+            chunks = []
+            while chunk := os.read(fd, 65536):
+                chunks.append(chunk)
+            return path, b"".join(chunks).decode("utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            return path, None
+        finally:
+            os.close(fd)
+    return None, []
+
+
 def read_boundaries(state_dir: str | None, names) -> list:
     """The boundary log's entries, `[(epoch seconds, build session id), ...]` in time order, read from
-    the directory the POINTER was found in, under the first name that has a log. Malformed lines are
-    skipped. Empty when there is no log."""
-    if not state_dir:
-        return []
-    for name in names:
-        try:
-            with open(os.path.join(state_dir, BOUNDARY_PREFIX + name), encoding="utf-8") as fh:
-                lines = fh.read().splitlines()
-        except OSError:
+    the directory the POINTER was found in, under the first name that has a log. A line is the time and
+    the build session, and, written by the Copilot adapter, the deployment that opened it (BF-01).
+    Malformed lines are skipped. Empty when there is no log."""
+    _path, lines = _boundary_log(state_dir, names)
+    return parse_boundaries(lines) if lines else []
+
+
+# The build of a line the Copilot adapter writes before it asks a deployment to start one, and replaces
+# once the deployment answers. One left behind marks calls made after a start whose answer never came:
+# that deployment may have opened a build for them, so they belong to no build this log can name and
+# are sent nowhere (review BF3-02).
+UNCONFIRMED = "-"
+# The interval after a start refused before it asked any deployment (no address, a credential refused):
+# also sent nowhere, and said as what it is (review BF6-07).
+REFUSED = UNCONFIRMED + "refused"
+# The interval after a pointer this adapter did not write, which named a build the log has none of: the chat
+# left the log's builds then, for one it cannot name (reviews BF6-02, BF7-05). Sent nowhere.
+UNLOGGED = UNCONFIRMED + "unlogged"
+
+
+def _boundary_fields(line: str):
+    """(time, build session, endpoint or None) of a boundary line, or None when it has no readable time
+    and build. Everything after the build is the endpoint, spaces included: split further, an endpoint
+    with a space in it made the line look malformed and dropped its boundary (review BF3-01)."""
+    parts = line.split(maxsplit=2)
+    if len(parts) < 2 or _epoch(parts[0]) is None:
+        return None
+    return parts[0], parts[1], parts[2].strip() if len(parts) == 3 else None
+
+
+def copilot_boundaries(lines) -> list | None:
+    """The Copilot boundary log as `[(epoch seconds, build session id or UNCONFIRMED), ...]` in time
+    order. A build's calls are reported whole — the server keeps one row per build and client session,
+    and each report replaces it, so a build split by endpoint would overwrite its row with a part of its
+    calls (reviews RB5-01, BF5-06). None when the log's times run backwards — the clock was set back —
+    so which build each call belongs to cannot be told (review BF4-03). The adapter appends each start's
+    marker in order and a confirmation at its marker's time, possibly after another start's marker when
+    two overlap, so a confirmation is checked against its marker, not its place (review BF5-07)."""
+    entries, latest, markers = [], None, set()
+    for fields in map(_boundary_fields, lines):
+        if fields is None or not fields[1]:
             continue
-        entries = []
-        for line in lines:
-            parts = line.split()
-            if len(parts) != 2:
-                continue
-            when = _epoch(parts[0])
-            if when is not None and parts[1]:
-                # A time written to the SECOND (`date -u` cannot portably do better) is read as the
-                # END of that second. The start-session call that wrote it is a turn logged before
-                # the command ran, and the agent's next turn needs a model round trip, so a turn in
-                # the same second is the old build session's. Read as the start of the second,
-                # 10:00:01Z took a 10:00:01.900 turn away from the session that made it. (Codex.)
-                if "." not in parts[0]:
-                    when += 1.0
-                entries.append((when, parts[1]))
-        # Stable: two entries written in the same second keep the order they were written in.
-        return sorted(entries, key=lambda e: e[0])
-    return []
+        when = _epoch(fields[0])
+        if "." not in fields[0]:
+            when += 1.0  # as parse_boundaries reads a whole second
+        confirms = fields[1] != UNCONFIRMED and (fields[0], fields[2]) in markers
+        if fields[1] == UNCONFIRMED:
+            markers.add((fields[0], fields[2]))
+        if not confirms:
+            if latest is not None and when < latest:
+                return None
+            latest = when
+        marked = {"refused": REFUSED, "unlogged": UNLOGGED}.get(fields[2]) if fields[1] == UNCONFIRMED else None
+        entries.append((when, marked or fields[1]))
+    return sorted(entries, key=lambda e: e[0])  # stable: a confirmation follows its marker at their shared time
+
+
+def current_build(lines):
+    """The build session a Copilot chat is on: the one whose start came last, in the order starts were
+    made — a confirmation counts from its own marker, so two starts answered in reverse order end on the
+    later start's build (review BF6-06). None when the last start was never answered, or none is logged."""
+    markers, rank, best, last_marker = {}, 0, (0, None), 0
+    for fields in map(_boundary_fields, lines):
+        if fields is None:
+            continue
+        rank += 1
+        if fields[1] == UNCONFIRMED:
+            markers[(fields[0], fields[2])] = rank
+            last_marker = rank
+            continue
+        started = markers.get((fields[0], fields[2]), rank)
+        if started >= best[0]:
+            best = (started, fields[1])
+    return best[1] if best[1] is not None and best[0] >= last_marker else None
+
+
+def logged_builds(lines) -> list:
+    """The build sessions a boundary log names, in the order its lines were written — not by their times,
+    which a clock stepped back can reorder (review BF3-04) — without the unconfirmed marker."""
+    return [fields[1] for fields in map(_boundary_fields, lines) if fields and fields[1] != UNCONFIRMED]
+
+
+def parse_boundaries(lines) -> list:
+    """`read_boundaries` for lines already read, so one reading of the log serves the split and the
+    deployment check (review RB1-07)."""
+    entries = []
+    for line in lines:
+        # A third field is the deployment's endpoint. Whatever it holds, the line's time is still a
+        # boundary: dropped, its build's calls fell into the build before and went out under that
+        # build's binding (reviews BF2-01, BF3-01). Only an endpoint binds the build (recorded_deployments).
+        fields = _boundary_fields(line)
+        if fields is None:
+            continue
+        parts = fields
+        when = _epoch(parts[0])
+        if when is not None and parts[1]:
+            # A time written to the SECOND (`date -u` cannot portably do better) is read as the
+            # END of that second. The start-session call that wrote it is a turn logged before
+            # the command ran, and the agent's next turn needs a model round trip, so a turn in
+            # the same second is the old build session's. Read as the start of the second,
+            # 10:00:01Z took a 10:00:01.900 turn away from the session that made it. (Codex.)
+            if "." not in parts[0]:
+                when += 1.0
+            entries.append((when, parts[1]))
+    # Stable: two entries written in the same second keep the order they were written in.
+    return sorted(entries, key=lambda e: e[0])
+
+
+def _is_endpoint(text: str) -> bool:
+    """Whether a line's third field is an endpoint the reporter would send to: the same rule as every
+    address it reads, so a malformed field neither binds a build nor makes a false conflict (BF1-05)."""
+    try:
+        _checked_endpoint(text, "a boundary line")
+        return True
+    except ReportError:
+        return False
+
+
+def canonical_endpoint(url: str) -> str:
+    """The deployment an MCP endpoint names, as one string to record and compare (BF-01): the scheme and
+    host in lower case, the scheme's default port left out, an empty path as `/`, and the path otherwise
+    exactly as written, since it is part of the endpoint. `url` is a checked endpoint, which has no
+    user name, query or fragment; anything else is returned in a form no checked endpoint matches."""
+    scheme, separator, rest = url.partition("://")
+    authority, _slash, path = rest.partition("/")
+    match = _ENDPOINT_AUTHORITY.fullmatch(authority)
+    if not separator or match is None:
+        return "unreadable:" + url
+    scheme = scheme.lower()
+    port = match.group("port")
+    if port is not None and int(port) == {"https": 443, "http": 80}.get(scheme):
+        port = None
+    host = match.group("host").lower()
+    if host.startswith("[") and (literal := _ipv6_literal(host)) is not None:
+        host = f"[{literal.compressed}]"  # [0::1] and [::1] are one address (BF1-05)
+    return f"{scheme}://{host}{'' if port is None else ':' + str(int(port))}/{path}"
+
+
+def recorded_deployments(lines) -> tuple:
+    """({build session id: the canonical endpoints its lines record}, the build sessions any line
+    names) from a boundary log's lines (BF-01)."""
+    bound, named = {}, set()
+    for fields in map(_boundary_fields, lines):
+        if fields is None:
+            continue
+        _time, build, endpoint = fields
+        named.add(build)
+        if endpoint is not None and build != UNCONFIRMED and _is_endpoint(endpoint):
+            bound.setdefault(build, set()).add(canonical_endpoint(endpoint))
+    return bound, named
+
+
+def bound_to_deployment(reports: list, target: str, path: str | None, lines: list, expected: str | None = None) -> tuple:
+    """(the reports the boundary log lets go to `target`, a reason for each it does not). A Copilot
+    build session's calls go only to a deployment that opened it, as the adapter recorded it (BF-01):
+    before, every build in the log went to whatever deployment the reporter resolved now, so a chat
+    resumed after a move sent the earlier build's id, models and token totals to the new deployment.
+    A build goes, whole, to a deployment any of its lines records: each was written when that
+    deployment returned the build, and a build ID two endpoints returned is one build of one backend —
+    an alias such as the hosted service's two domains, or a restore of the same data (build IDs are
+    ULIDs) — whose row a part would overwrite (reviews RB1-02, BF4-01, RB5-01, BF5-06). A build no
+    line binds is not assumed to be the current deployment's. `path` and `lines` are the log as run()
+    read it once; `expected` is where it would be when there is none. The address is not echoed: the
+    log names it."""
+    if lines is None:
+        return [], [f"build session {r['build_session_id']}: its usage was not sent. {path} could not be read, so which "
+                    "deployment opened it cannot be checked. Make the file readable, and its usage is reported on the "
+                    "next turn." for r in reports if r.get("turns")]
+    bound, named = recorded_deployments(lines)
+    want = canonical_endpoint(target)
+    kept, withheld = [], []
+    later = ("If a deployment returns this build when the chat next opens or resumes, the session-start hook (session-state "
+             "1.10.1 or later) records it and the build's usage is reported there from the next turn; otherwise it is not "
+             "reported from here.")
+    for index, report in enumerate(reports):
+        bsid = report["build_session_id"]
+        calls = report.get("turns") or 0
+        recorded = bound.get(bsid, set())
+        if bsid == UNCONFIRMED:
+            if calls:
+                withheld.append(
+                    f"{calls} model call(s) were not sent. {path} records a build-session start on a deployment whose "
+                    "answer never came, and these calls were made after it: that deployment may have opened a build "
+                    "for them, so they are not sent to any deployment.")
+        elif bsid == REFUSED:
+            if calls:
+                withheld.append(
+                    f"{calls} model call(s) were not sent. {path} records that this chat's build-session start was refused "
+                    "before it asked any deployment (no address, credential or branch, or its state could not be "
+                    "written), and these calls were made after it: they belong to no build session, so they are not sent.")
+        elif bsid == UNLOGGED:
+            if calls:
+                withheld.append(
+                    f"{calls} model call(s) were not sent. {path} records that this chat's build-session pointer was "
+                    "changed, by something other than this hook, to a build session the log does not name, and these "
+                    "calls were made after it: which deployment they belong to is unknown, so they are not sent.")
+        elif want in recorded:
+            kept.append(report)
+        elif recorded:
+            withheld.append(
+                f"build session {bsid}: its usage was not sent. {path} records that another deployment opened it, "
+                "not the one this report would go to, and its usage goes only there: connect this chat to that "
+                "deployment (POSTMQ_MCP_URL, or that deployment's kit) to report it.")
+        elif path is None:
+            withheld.append(
+                f"build session {bsid}: its usage was not sent. There is no build-session boundary log "
+                f"{'at ' + expected + ' ' if expected else ''}to record which PostMQ deployment opened it, so it is not "
+                f"assumed to be the one this report would go to. {later}")
+        elif bsid in named:
+            withheld.append(
+                f"build session {bsid}: its usage was not sent. Its line in {path} names no deployment — a line from "
+                "session-state older than 1.10.1, which an earlier kit may already have reported — so it is not assumed "
+                f"to belong to the one this report would go to. {later} If this chat's hook is older than session-state "
+                "1.10.1, update the kit's session-state component with the usage reporter.")
+        else:
+            withheld.append(
+                f"build session {bsid}: its usage was not sent. {path} has no line for it, so which deployment opened it "
+                f"is unknown and it is not assumed to be the one this report would go to. {later}")
+    return kept, withheld
 
 
 def _reconcile_pointer(boundaries: list, pointer_id: str, pointer_dir: str | None, names) -> list:
@@ -2192,7 +2437,7 @@ class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
 
 # build_opener drops its default redirect handler when given a subclass of it.
 _OPENER = urllib.request.build_opener(_RefuseRedirects)
-# Plain http:// is only ever this machine (_require_encrypted refuses anything else), and an ambient HTTP_PROXY would
+# Plain http:// is only ever this machine (_checked_endpoint refuses anything else), and an ambient HTTP_PROXY would
 # carry it OFF this machine in cleartext, bearer and all (Codex). https:// keeps the default proxy handling: a proxy
 # sees only a CONNECT tunnel.
 _OPENER_DIRECT = urllib.request.build_opener(_RefuseRedirects, urllib.request.ProxyHandler({}))
@@ -2208,7 +2453,39 @@ def _urlopen(req, timeout):
 _SECRET = ""  # the credential _credential() accepted, so _redact() redacts what was actually sent
 
 
-def _credential_value() -> tuple[str, str]:
+def _credential_file_text(path):
+    """The credential file's text, stripped; "" when nothing is there; None when something is there that cannot be read
+    as one — not a regular file, unreadable, or past 64 KiB, which no credential comes near (reviews AA-02, R26-02). A
+    regular file only, opened without blocking: a pipe with no writer would stall the open, a device the read. Bytes
+    that are not UTF-8 are kept as U+FFFD, so the format check names them. The session-start script reads only a
+    regular file too."""
+    try:
+        # Binary on Windows, where text mode ends a read at a Ctrl-Z and the file would read as empty (review AC-03).
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError:
+        return ""
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks, size = [], 0
+        while size <= 65536:
+            chunk = os.read(fd, 65537 - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if size > 65536:
+        return None
+    return b"".join(chunks).decode("utf-8", "replace").strip()
+
+
+def _credential_value() -> tuple:
     """The credential and where it came from, unchecked: POSTMQ_CREDENTIAL, else the file named by
     POSTMQ_CREDENTIAL_FILE, else ~/.config/postmq/credential. The same order as the wake receiver, so one
     credential file serves both scripts; a hook run from an unexported subshell at session close found
@@ -2216,16 +2493,16 @@ def _credential_value() -> tuple[str, str]:
     value = (os.environ.get("POSTMQ_CREDENTIAL") or "").strip()
     if value:
         return value, "POSTMQ_CREDENTIAL"
-    # A fixed LABEL, never the path itself: the path is the operator's to write, and printed into a log it could carry
-    # a line break that forges a second log line (Codex).
+    path, label = _credential_file()
+    return _credential_file_text(path), label
+
+
+def _credential_file() -> tuple:
+    """The credential file's path and the LABEL a message names it by — never the path itself: the path is the
+    operator's to write, and printed into a log it could carry a line break that forges a second log line (Codex)."""
     named = os.environ.get("POSTMQ_CREDENTIAL_FILE")
     label = "the file named by POSTMQ_CREDENTIAL_FILE" if named else "~/.config/postmq/credential"
-    path = named or os.path.expanduser("~/.config/postmq/credential")
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            return handle.read().strip(), label
-    except (OSError, UnicodeDecodeError):
-        return "", label
+    return named or os.path.expanduser("~/.config/postmq/credential"), label
 
 
 def _credential() -> str:
@@ -2234,8 +2511,17 @@ def _credential() -> str:
     pasted line ending would put the credential in the log. The check is a credential-FORMAT rule,
     stricter than what a header allows: a credential is `pmq_` + base64url, so anything outside
     printable ASCII (a space, a tab, non-ASCII) is a paste mistake rather than a credential."""
+    return _checked_credential(*_credential_value())
+
+
+def _checked_credential(value, source) -> str:
+    """`value`, read from `source`, checked as _credential checks it: None is a file there and unreadable, "" none at
+    all. Apart from the reading, so a caller that has read the file itself — once — checks what it read (review
+    AE-01)."""
     global _SECRET
-    value, source = _credential_value()
+    if value is None:
+        raise ReportError(f"the credential file ({source}) is there but is not a regular file this user can read, "
+                          "or is larger than any credential. Nothing was sent.")
     if not value:
         raise ReportError("no PostMQ credential — set POSTMQ_CREDENTIAL or put one in ~/.config/postmq/credential "
                           "(it needs the write_session_state scope). Nothing was sent.")
@@ -2439,47 +2725,192 @@ class McpClient:
         return _tool_payload(_parse_rpc(text, call_id))
 
 
-def _require_encrypted(url: str, variable: str) -> str:
-    """Refuse an endpoint the credential would reach unencrypted: https://, or plain http:// to this machine only
-    (local development). The URL is not echoed: it is the operator's to write and can carry userinfo. Backlog
-    01a176da-288d."""
+# ── the deployment endpoint (GitHub #1546, WS7) ───────────────────────────────────────────────────────────────────────
+# One contract in every kit script, held by tools/tests/postmq-endpoints: an address comes from its environment
+# variable, then from the install stamp beside the kit's scripts, and otherwise the script refuses and sends nothing.
+# There is no default address. A default was how a machine missing one variable carried its credential, and whatever
+# it sent with it, to PostMQ's hosted service when the credential was issued by another deployment.
+
+ENDPOINT_VARIABLES = {"api": "POSTMQ_API_URL", "mcp": "POSTMQ_MCP_URL", "dashboard": "POSTMQ_DASHBOARD_URL"}
+ENDPOINT_FIELDS = {"api": "api_url", "mcp": "mcp_url", "dashboard": "dashboard_url"}
+ENDPOINT_STAMP_MAX_BYTES = 64 * 1024
+# Trimmed of ASCII whitespace only, as the shell reader trims ([[:space:]]): str.strip() would also take Unicode
+# spaces, and the readers would then disagree about a padded value (review R4-02).
+ENDPOINT_SPACE = " \t\r\n\f\v"
+_ENDPOINT_AUTHORITY = re.compile(r"^(?P<host>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*|\[[0-9A-Fa-f:.]+\])(?::(?P<port>[0-9]{1,5}))?$")
+_ENDPOINT_PATH = re.compile(r"^[A-Za-z0-9._~/-]*$")
+_ENDPOINT_IPV4 = re.compile(r"^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$")
+
+
+def endpoint_stamp_path() -> str:
+    """The stamp an address is read from: `postmq-kit.json` one directory above this script, where every install route
+    puts it (`.claude/`, `.codex/`, `.zcode/`, `.agents/`, `.github/postmq/`, or a plugin's root, written by the
+    marketplace that built the plugin). Never the working directory's, so a repository cannot choose where a plugin
+    sends the credential."""
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "postmq-kit.json")
+
+
+def deployment_url(kind: str, _snapshot=None) -> str:
+    """The checked `kind` address ("api", "mcp" or "dashboard"). Raises ReportError, having sent nothing, when there is
+    none or the credential may not go to it. The API and dashboard come back without a trailing slash; the MCP
+    endpoint exactly as written, because its path is part of it."""
+    variable = ENDPOINT_VARIABLES[kind]
+    value = (os.environ.get(variable) or "").strip(ENDPOINT_SPACE)
+    source = variable
+    if not value:
+        path = endpoint_stamp_path()
+        field = ENDPOINT_FIELDS[kind]
+        value, problem = _stamp_endpoint(path, field, _snapshot)
+        if value is None:
+            raise ReportError(
+                f"No PostMQ deployment address: {variable} is not set and {problem}. Set {variable}, or install the "
+                "PostMQ kit again from your PostMQ server, which records its addresses in postmq-kit.json; a kit that "
+                "came from a plugin is reinstalled from its marketplace instead, never installed beside it. Nothing "
+                "was sent.")  # beside a plugin, every hook would run twice (review KG1-03)
+        source = f"the {field} in {path}"
+    checked = _checked_endpoint(value, source)
+    return checked if kind == "mcp" else checked.rstrip("/")
+
+
+def deployment_urls(*kinds: str) -> dict:
+    """Several checked addresses from ONE reading of the stamp (review N-03): read field by field, a stamp replaced
+    between two reads would pair one deployment's API with another's MCP endpoint, and a credential meant for one
+    would go to the other. Raises as deployment_url does, having sent nothing."""
+    snapshot = {}
+    return {kind: deployment_url(kind, snapshot) for kind in kinds}
+
+
+def _read_stamp(path: str):
+    """(the stamp's bytes, read bounded, None), or (None, why they cannot be read)."""
     try:
-        parts = urllib.parse.urlsplit(url)
-        host = (parts.hostname or "").lower()
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None, f"{path} is not a regular file"
+        with open(path, "rb") as handle:
+            return handle.read(ENDPOINT_STAMP_MAX_BYTES + 1), None
+    except FileNotFoundError:
+        return None, f"there is no {path}"
+    except OSError:
+        return None, f"{path} could not be read"
+
+
+def _refuse_json_constant(name):
+    """NaN, Infinity and -Infinity are not JSON. Python's json accepts them; JSON.parse and .NET refuse them, so a stamp
+    holding one is refused here too rather than read by some readers only (review H-05)."""
+    raise ValueError(f"{name} is not JSON")
+
+
+def _stamp_endpoint(path: str, field: str, snapshot=None):
+    """(the recorded address, None), or (None, why there is none). The stamp must be a regular file (not a link) no
+    bigger than any stamp, and the address must be written the way EVERY kit reader reads it, the session-start hook's
+    flat-text reader included: the field once, literally, at the top level, with a plain value, in a stamp that uses no
+    \\u escape. Anything else is refused rather than read two ways (reviews R2-02 and Gemini R2-01). A `snapshot` dict
+    keeps the first reading of the stamp and serves every later field from it (review N-03)."""
+    if snapshot is not None and path in snapshot:
+        raw, problem = snapshot[path]
+    else:
+        raw, problem = _read_stamp(path)
+        if snapshot is not None:
+            snapshot[path] = (raw, problem)
+    if raw is None:
+        return None, problem
+    if len(raw) > ENDPOINT_STAMP_MAX_BYTES:
+        return None, f"{path} is larger than any stamp"
+    try:
+        text = raw.decode("utf-8")
+        stamp = json.loads(text, parse_constant=_refuse_json_constant)
+    except (ValueError, RecursionError):
+        return None, f"{path} is not a JSON stamp"
+    if "\\u" in text:
+        return None, f"{path} uses a \\u escape, which no stamp needs and not every kit reader can read"
+    if len(re.findall('"' + re.escape(field) + r'"\s*:', text)) > 1:
+        return None, f"{path} names {field} more than once"
+    value = stamp.get(field) if isinstance(stamp, dict) else None
+    if not isinstance(value, str) or not value.strip(ENDPOINT_SPACE):
+        return None, f"{path} records no {field}"
+    if re.search('"' + re.escape(field) + r'"\s*:\s*"' + re.escape(value) + '"', text) is None:
+        return None, f"{path} writes {field} with an escape, which not every kit reader reads the same way"
+    return value.strip(ENDPOINT_SPACE), None
+
+
+def _checked_endpoint(url: str, source: str) -> str:
+    """https://, or plain http:// to this machine only, so the credential never crosses the network in clear; and plain
+    ASCII with a host name or a valid bracketed IPv6 literal, a port from 1 to 65535, a path of plain characters with
+    no `.` or `..` segment, and no user name, query or fragment, so the address is exactly the one it reads as. The
+    same rule, case for case, as every other kit reader (tools/tests/postmq-endpoints). The address is not echoed: it
+    is the operator's to write. Backlog 01a176da-288d."""
+    scheme, separator, rest = url.partition("://")
+    authority, slash, path = rest.partition("/")
+    match = _ENDPOINT_AUTHORITY.fullmatch(authority)
+    host = match.group("host") if match else ""
+    port = match.group("port") if match else None
+    plain = (bool(separator) and url.isascii() and url.isprintable() and " " not in url
+             and scheme in ("https", "http") and match is not None
+             and (port is None or 1 <= int(port) <= 65535)
+             and _ENDPOINT_PATH.fullmatch(slash + path) is not None
+             and not any(segment in (".", "..") for segment in path.split("/"))
+             and (not host.startswith("[") or _ipv6_literal(host) is not None)
+             and _endpoint_numeric_host(host))
+    if plain and (scheme == "https" or _endpoint_loopback(host)):
+        return url
+    raise ReportError(
+        f"{source} must be an https:// address (plain http:// is allowed only to localhost or a loopback address), "
+        "with no user name, query or fragment, because the credential would otherwise cross the network unencrypted "
+        "or go somewhere other than the address it reads as. Nothing was sent.")
+
+
+def _ipv6_literal(host: str):
+    try:
+        return ipaddress.IPv6Address(host[1:-1])
     except ValueError:
-        parts, host = None, ""
-    if parts is not None and parts.scheme == "https" and host:
-        return url
-    if parts is not None and parts.scheme == "http" and _is_this_machine(host):
-        return url
-    raise ReportError(f"{variable} must be an https:// address (plain http:// is allowed only to localhost or a "
-                      "loopback address), because the credential would otherwise cross the network unencrypted. "
-                      "Nothing was sent.")
+        return None
 
 
-def _is_this_machine(host: str) -> bool:
-    """A loopback ADDRESS, or `localhost` / a `.localhost` name (RFC 6761). Never a prefix test on the text: a
-    hostname such as `127.0.0.1.example.com` is somebody else's machine."""
-    if host == "localhost" or host.endswith(".localhost"):
+def _endpoint_loopback(host: str) -> bool:
+    """localhost in any case, 127.x.y.z written as four decimal octets, or [::1]. Not a `.localhost` name: whether one
+    reaches this machine is up to the resolver, which may ask DNS, and a plain http:// request carries the credential
+    in clear (review H-02)."""
+    lowered = host.lower()
+    if lowered == "localhost":
         return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+    if lowered.startswith("["):
+        literal = _ipv6_literal(lowered)
+        return literal == ipaddress.IPv6Address("::1")  # exactly ::1, however written; not a mapped IPv4
+    return (_ENDPOINT_IPV4.fullmatch(lowered) is not None and lowered.split(".")[0] == "127"
+            and all(int(octet) <= 255 for octet in lowered.split(".")))
 
 
-def send_mcp(arguments: dict) -> dict:
-    url = _require_encrypted(os.environ.get("POSTMQ_MCP_URL") or DEFAULT_MCP_URL, "POSTMQ_MCP_URL")
-    credential = _credential()
+def _endpoint_numeric_host(host: str) -> bool:
+    """A host whose last label is a number (decimal, or 0x hex) is an IPv4 address to every URL parser, so it must be a
+    canonical one: four decimal octets with no leading zero, each at most 255. Anything else would be read differently
+    by different parsers (Node rejects it; others read 127.010.0.1 as octal)."""
+    last = host.lower().rsplit(".", 1)[-1]
+    if host.startswith("[") or not re.fullmatch(r"[0-9]+|0x[0-9a-f]*", last):
+        return True
+    return _ENDPOINT_IPV4.fullmatch(host) is not None and all(int(octet) <= 255 for octet in host.split("."))
+
+
+# For a caller from an earlier kit kept beside this reporter — a Copilot hook adapter or Cloud Wake lifecycle an install
+# left at its older version (review R32-01) — the two names it calls, with no hosted default behind them. Such a caller
+# passes `POSTMQ_MCP_URL or DEFAULT_MCP_URL`: DEFAULT_MCP_URL is None, and the address it gets back is the one this
+# reporter resolves — the variable, else the install stamp — or the refusal, so it never sends where this kit would not.
+DEFAULT_MCP_URL = None
+
+
+def _require_encrypted(url, variable):
+    """An earlier kit's call: what was read from `variable` (or None) is not used on its own; the address is this kit's
+    resolution, under this kit's one rule, or ReportError, having sent nothing."""
+    return deployment_url("mcp")
+
+
+def send_mcp(arguments: dict, *, url: str | None = None, credential: str | None = None) -> dict:
+    url = url if url is not None else deployment_url("mcp")
+    credential = credential if credential is not None else _credential()
     return McpClient(url, credential).call_tool(TOOL_NAME, arguments)
 
 
-def send_rest(arguments: dict) -> dict:
-    base = os.environ.get("POSTMQ_API_URL")
-    if not base:
-        raise ReportError("--rest needs POSTMQ_API_URL (e.g. https://api.postmq.com).")
-    url = _require_encrypted(base.rstrip("/"), "POSTMQ_API_URL") + REST_ROUTE
-    credential = _credential()
+def send_rest(arguments: dict, *, url: str | None = None, credential: str | None = None) -> dict:
+    url = url if url is not None else deployment_url("api") + REST_ROUTE
+    credential = credential if credential is not None else _credential()
     _status, _headers, text = _http(url, arguments, {
         "Authorization": f"Bearer {credential}",
         "Content-Type": "application/json",
@@ -2492,22 +2923,41 @@ def send_rest(arguments: dict) -> dict:
 
 
 def _target(rest: bool) -> dict:
-    if rest:
-        base = os.environ.get("POSTMQ_API_URL") or ""
-        return {"transport": "rest", "url": (base.rstrip("/") + REST_ROUTE) if base else None, "route": f"POST {REST_ROUTE}"}
-    return {"transport": "mcp", "url": os.environ.get("POSTMQ_MCP_URL") or DEFAULT_MCP_URL, "tool": TOOL_NAME}
+    """Where a send would go, for --dry-run. An address that a send would refuse is shown as null, with the reason."""
+    try:
+        url = deployment_url("api") + REST_ROUTE if rest else deployment_url("mcp")
+        refused = None
+    except ReportError as e:
+        url, refused = None, str(e)
+    target = ({"transport": "rest", "url": url, "route": f"POST {REST_ROUTE}"} if rest
+              else {"transport": "mcp", "url": url, "tool": TOOL_NAME})
+    if refused:
+        target["refused"] = refused
+    return target
 
 
-def send(arguments: dict, *, rest: bool) -> bool:
+def destination(rest: bool):
+    """(url, credential) for a send. Raises ReportError, having sent nothing, when there is no address or credential."""
+    url = deployment_url("api") + REST_ROUTE if rest else deployment_url("mcp")
+    return url, _credential()
+
+
+def send(arguments: dict, *, rest: bool, to=None) -> bool:
     """Send via the chosen transport and log the outcome. Raises ReportError.
 
     Returns whether the server APPLIED the write. `applied: false` means the row already holds a
     report with a later `window_end`, so this one was discarded — a success with nothing to retry,
     and the one outcome the caller must not treat as "the server now has my numbers". A server that
     predates the flag omits it, and an absent flag is read as applied, so the older behaviour is
-    unchanged."""
+    unchanged.
+
+    `to` is a destination() the caller resolved once for every report it sends (review N-01)."""
+    # One deployment and one credential for the whole report, the metadata-free retry included (review H-08): resolving
+    # them again for the retry could carry the same report, and the credential, to an address changed in between.
+    url, credential = to if to is not None else destination(rest)
+    transmit = send_rest if rest else send_mcp
     try:
-        result = send_rest(arguments) if rest else send_mcp(arguments)
+        result = transmit(arguments, url=url, credential=credential)
     except ReportError as e:
         # The stamp is checked against the server's grammar before it is sent, so this is the case where the two
         # disagree anyway — a newer rule, a character table that differs. The usage row is what this hook is for.
@@ -2515,7 +2965,7 @@ def send(arguments: dict, *, rest: bool) -> bool:
             raise
         _log("the server refused this project's kit stamp as malformed; sending the usage without it")
         arguments = without_stamp(arguments)
-        result = send_rest(arguments) if rest else send_mcp(arguments)
+        result = transmit(arguments, url=url, credential=credential)
     created = result.get("created") if isinstance(result, dict) else None
     applied = result.get("applied") if isinstance(result, dict) else None
     if applied is False:
@@ -2530,7 +2980,7 @@ def send(arguments: dict, *, rest: bool) -> bool:
 
 # ── the hook path ─────────────────────────────────────────────────────────
 def run(hook: dict, *, dry_run: bool = False, rest: bool = False,
-        explicit_transcript: bool = False, agent: str | None = None) -> int:
+        explicit_transcript: bool = False, agent: str | None = None, pinned_from_stamp: bool = False) -> int:
     """Return 0 on success, 1 on any failure (main() maps that through --strict).
 
     `explicit_transcript` says a person named this file (`--dry-run <path>`, `--backfill`), so it
@@ -2664,8 +3114,42 @@ def run(hook: dict, *, dry_run: bool = False, rest: bool = False,
     # goes to the pointer's build session — and the log says so rather than splitting by a guess.
     # An explicit build session (POSTMQ_BUILD_SESSION_ID, --backfill, --build-session) is an
     # operator naming ONE attribution, so it is never split.
-    boundaries = [] if override else read_boundaries(pointer_dir, pointer_names)
-    if boundaries and build_session_id and boundaries[-1][1] != build_session_id:
+    log_path, log_lines = (None, []) if override else _boundary_log(pointer_dir, pointer_names)
+    unordered = False
+    blocked, blocked_places = None, []
+    if reading_agent == AGENT_COPILOT and not override:
+        # The adapter could not record a move in the log and said so beside it (review BF8-01), or, when it could not
+        # use the repository's state folder at all, in the user's own PostMQ folder (reviews BF10-01, BF10-02): nothing
+        # from this chat is reported.
+        places = [os.path.join(pointer_dir, "build-session-blocked-" + name) for name in pointer_names] if pointer_dir else []
+        places += [os.path.join(os.path.expanduser("~/.config/postmq/copilot-blocked"), name)
+                   for name in dict.fromkeys(n for n in (claude_session_id, *pointer_names) if n)]
+        blocked = next((place for place in places if os.path.exists(place)), None)
+        blocked_places = places
+    if reading_agent == AGENT_COPILOT and not override:
+        # The Copilot adapter's log: each line's interval is a (build, endpoint) segment (review BF4-01), and the log
+        # decides over the pointer, which it writes after the log — a pointer naming an earlier build is behind it
+        # (review BF1-02), and one the log has no line for came from elsewhere and is unbound (review BF4-06).
+        ordered = copilot_boundaries(log_lines) if log_lines else []
+        unordered = ordered is None
+        boundaries = ordered or []
+        if build_session_id and boundaries and not any(bsid == build_session_id for _t, bsid in boundaries):
+            _log(f"the pointer names build session {build_session_id}, which {log_path} has no line for: the log decides "
+                 "which build each call belongs to.")
+            # Written after the log's last line, it marks where the chat left the log's builds: calls after it belong
+            # to no build the log can name, and are not sent (review BF5-05).
+            try:
+                written = os.path.getmtime(os.path.join(pointer_dir or "", STATE_PREFIX + pointer_names[0]))
+            except (OSError, IndexError, TypeError):
+                written = None
+            if written is not None and written > boundaries[-1][0]:
+                boundaries.append((written, UNLOGGED))  # said as what it is (reviews RB8-02, BF8-04)
+    else:
+        boundaries = [(when, bsid) for when, bsid in (parse_boundaries(log_lines) if log_lines else [])
+                      if bsid != UNCONFIRMED]
+    if reading_agent == AGENT_COPILOT:
+        pass
+    elif boundaries and build_session_id and boundaries[-1][1] != build_session_id:
         # The log and the pointer disagree about who is current: something wrote the pointer
         # without logging, which is what a skill that predates the log does. The pointer is right
         # about WHO, and its own modification time says WHEN. Attributing the whole transcript to
@@ -2685,7 +3169,7 @@ def run(hook: dict, *, dry_run: bool = False, rest: bool = False,
         totals = list(split.values())
         reports = [build_arguments(transcript, claude_session_id, bsid, tot, reading_agent)
                    for bsid, tot in split.items()]
-        arguments = next(r for r in reports if r["build_session_id"] == build_session_id)
+        arguments = next((r for r in reports if r["build_session_id"] == build_session_id), reports[-1])
     else:
         reading = (aggregate(transcript, reading_agent, client_session_id=claude_session_id)
                    if reading_agent == AGENT_COPILOT else aggregate(transcript, reading_agent))
@@ -2694,11 +3178,95 @@ def run(hook: dict, *, dry_run: bool = False, rest: bool = False,
                                     reading, reading_agent)
         reports = [arguments]
 
+    # One deployment and one credential for every report of this invocation (review N-01), resolved before the stamp's
+    # fields are attached: an install's details go only to the deployment that install records (review W-05). With the
+    # address in its variable the user chose it — unless a caller pinned it there from the stamp (pinned_from_stamp).
+    kind = "api" if rest else "mcp"
+    try:
+        to, unresolved = (None, None) if dry_run else (destination(rest), None)
+    except ReportError as error:
+        to, unresolved = None, error
+    records = None
+    # A dry run previews where a send would go, resolved once: the address it shows is the one its install details
+    # were checked against (reviews R22-05, Z-03).
+    preview = _target(rest) if dry_run else None
+    if pinned_from_stamp or not (os.environ.get(ENDPOINT_VARIABLES[kind]) or "").strip(ENDPOINT_SPACE):
+        if to is not None:
+            records = (ENDPOINT_FIELDS[kind], to[0][:-len(REST_ROUTE)] if rest else to[0])
+        elif preview is not None and preview.get("url"):
+            # The same check a send makes; with no address nothing could be sent, and the preview shows the stamp.
+            records = (ENDPOINT_FIELDS[kind], preview["url"][:-len(REST_ROUTE)] if rest else preview["url"])
     # This project's copy of the kit, on every report, so a session end counts it (§7.5).
-    stamp = kit_stamp_fields(project_dir or cwd)
+    stamp = kit_stamp_fields(project_dir or cwd, records)
     if stamp:
         reports = [with_stamp(r, stamp) for r in reports]
         arguments = next(r for r in reports if r["build_session_id"] == arguments["build_session_id"])
+
+    # A Copilot build session's usage goes only to the deployment that opened it, as the adapter's
+    # boundary log records it, and every other is withheld before anything is sent (BF-01). An explicit
+    # build session is an operator naming one attribution, as above. With no address to compare,
+    # nothing can be sent either, and the refusal below says why.
+    # A build withheld is said, and fails the run only when nothing is left to send: a chat's older
+    # build that can never be bound is not a failure of every later turn (reviews RB1-01, BF1-07).
+    withheld = []
+    if reading_agent == AGENT_COPILOT and not override:
+        target = to[0] if to is not None else (preview or {}).get("url")
+        expected = os.path.join(pointer_dir, BOUNDARY_PREFIX + pointer_names[0]) if pointer_dir and pointer_names else None
+        relogged = _boundary_log(pointer_dir, pointer_names)[1] if log_path is not None else None
+        # A block written while the transcript was read stops this report too (review BF11-03).
+        blocked = blocked or next((place for place in blocked_places if os.path.exists(place)), None)
+        several = len({bsid for _t, bsid in boundaries}) > 1
+        if blocked is not None:
+            try:
+                with open(blocked, encoding="utf-8", errors="replace") as handle:
+                    why = handle.readline(500).strip() or "a move it could not record"
+            except OSError:
+                why = "a move it could not record"
+            withheld = [f"build session {r['build_session_id']}: its usage was not sent. {blocked} blocks this chat ({why}), "
+                        "so which build each later call belongs to cannot be told; nothing from this chat is sent. Start a "
+                        "new Copilot chat." for r in reports if not r["build_session_id"].startswith(UNCONFIRMED)]
+            reports = []
+        elif unordered or (several and any(tot.get("_clock_ran_back") for tot in totals)):
+            withheld = [f"build session {r['build_session_id']}: its usage was not sent. The times in "
+                        f"{log_path if unordered else transcript} run backwards — the clock was set back — so which build "
+                        "each call belongs to cannot be told, and nothing from this chat is sent. Start a new Copilot "
+                        "chat: its log and transcript start afresh (reviews RB6-02, BF6-07)." for r in reports
+                        if not r["build_session_id"].startswith(UNCONFIRMED)]
+            reports = []
+        elif log_path is not None and relogged != log_lines:
+            # Read before the transcript, the log may not cover its later calls: a start can have begun in between
+            # (review BF5-03). The next turn reads both again.
+            withheld = [f"build session {r['build_session_id']}: its usage was not sent this time: {log_path} changed "
+                        "while it was read, so the transcript's later calls may belong to a build it did not yet name. "
+                        "The next turn reports it." for r in reports]
+            reports = []
+        elif rest:
+            # The log binds MCP endpoints; a REST address cannot be checked against them (reviews RB1-03, BF1-01).
+            withheld = [f"build session {r['build_session_id']}: its usage was not sent. A Copilot build session's usage "
+                        "goes only to the MCP endpoint that opened it, which a --rest report cannot be checked against: "
+                        "report it without --rest." for r in reports]
+            reports = []
+        elif target:
+            reports, withheld = bound_to_deployment(reports, target, log_path, log_lines, expected)
+        else:
+            # No address to check the lines against: nothing can be sent, and a preview says so rather
+            # than offering the reports as sendable (review BF2-04).
+            why = str(unresolved) if unresolved is not None else (preview or {}).get("refused") or "there is none"
+            withheld = [f"build session {r['build_session_id']}: its usage was not sent, and which deployment opened it was "
+                        f"not checked, because nothing could be sent: {why}" for r in reports]
+            reports = []
+        for reason in withheld:
+            _log(reason)
+        # A report of no calls is not one to offer: with nothing left that carries a call, nothing is sendable, and a
+        # preview offers none (reviews BF4-07, BF5-09).
+        reports = [r for r in reports if not _carries_nothing(r)]
+        if not reports:
+            if dry_run:
+                preview["withheld"] = withheld
+                print(json.dumps(preview, indent=2))
+            return 1
+        if reports:
+            arguments = next((r for r in reports if r["build_session_id"] == build_session_id), reports[-1])
 
     # A ZCode `Stop` hook fires AFTER a turn, so a report with no turns means the rollout was
     # empty, truncated to nothing, or not the one this session is writing. Sending it would put
@@ -2711,7 +3279,7 @@ def run(hook: dict, *, dry_run: bool = False, rest: bool = False,
         return 1
 
     if dry_run:
-        out = _target(rest)
+        out = preview
         # The FILE this preview was read from. Discovery runs again on the real send, and between
         # the two the winner can change — so a preview that does not name its source cannot be
         # turned into a send of the same thing. Pass this path back on the send. (Found by Codex,
@@ -2721,6 +3289,8 @@ def run(hook: dict, *, dry_run: bool = False, rest: bool = False,
         if len(reports) > 1:
             # Everything a send would make, one report per build session, in the order they opened.
             out["reports"] = reports
+        if withheld:
+            out["withheld"] = withheld
         print(json.dumps(out, indent=2))
         return 0
 
@@ -2786,14 +3356,23 @@ def run(hook: dict, *, dry_run: bool = False, rest: bool = False,
     # ZCode only — see the scope note on HIGH_WATER_PREFIX.
     if arguments["agent"] != AGENT_ZCODE:
         if len(reports) == 1:
-            send(reports[0], rest=rest)
+            # The refusal of the one resolution, never a second try (reviews X-03, R22-03): a second could find a
+            # deployment that appeared since and send to it the details checked against none.
+            if unresolved is not None:
+                raise unresolved
+            send(reports[0], rest=rest, to=to)
             return 0
         # One report per build session. A failure on one does not stop the others: each is its own
         # row, and an earlier session's figures are no less true because a later send failed.
+        # All of them to the one deployment, with the one credential, resolved above (review N-01).
+        if unresolved is not None:
+            for r in reports:
+                _log(f"{unresolved} (non-fatal; build session {r['build_session_id']})")
+            return 1
         failed = 0
         for r in reports:
             try:
-                send(r, rest=rest)
+                send(r, rest=rest, to=to)
             except ReportError as e:
                 _log(f"{e} (non-fatal; build session {r['build_session_id']})")
                 failed += 1
@@ -2824,7 +3403,9 @@ def run(hook: dict, *, dry_run: bool = False, rest: bool = False,
     # Only raise the LOCAL mark when the server says it took the write. The mark means "the row
     # holds at least this", so recording it after a report the server discarded would leave the
     # local guard refusing to re-send figures that never landed.
-    if send(arguments, rest=rest):
+    if unresolved is not None:
+        raise unresolved  # the one resolution's refusal, never a second try (review X-03)
+    if send(arguments, rest=rest, to=to):
         write_high_water(mark, counts)
     return 0
 

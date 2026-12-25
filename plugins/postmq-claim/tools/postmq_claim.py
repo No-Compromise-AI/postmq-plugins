@@ -155,8 +155,10 @@ not in a receipt. `--job` sends only the JSON object you pass.
 
 ENV
     POSTMQ_CREDENTIAL / POSTMQ_CREDENTIAL_FILE   the agent's credential, exactly as postmq-wake.py reads it
-    POSTMQ_API_URL          REST base (default https://api.postmq.com); https:// only, plain http:// to this machine
-                            only, and a redirect is refused rather than followed
+    POSTMQ_API_URL          REST base; otherwise the `api_url` the install stamp (postmq-kit.json, one directory above
+                            this file) records, and with neither nothing is sent (exit 3). https:// only, plain http://
+                            to this machine only, no user name, query or fragment, and a redirect is refused rather
+                            than followed
     POSTMQ_HOST_STATE       the host-shared gate directory (default ~/.local/state/postmq-host)
     POSTMQ_HOST_KEY         the provider host identity a receipt names (default: this machine's id)
 
@@ -195,6 +197,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import stat
 import socket
 import subprocess
 import sys
@@ -219,8 +222,7 @@ if WINDOWS:  # pragma: no cover - exercised natively on Windows (tools/tests/pos
     import winreg
     from ctypes import wintypes
 
-VERSION = "1.4.2"
-DEFAULT_API_URL = "https://api.postmq.com"
+VERSION = "1.5.1"
 PROVIDER = "generic"
 ADVISORY = {"ownership": "advisory", "descendant_supervision": "advisory", "memory_accounting": "advisory",
             "revocation": "advisory"}
@@ -322,6 +324,38 @@ class Transient(Exception):
 _SECRET = None
 
 
+def _credential_file_text(path):
+    """The credential file's text, stripped; "" when nothing is there; None when something is there that cannot be read
+    as one — not a regular file, unreadable, or past 64 KiB, which no credential comes near (reviews AA-02, R26-02). A
+    regular file only, opened without blocking: a pipe with no writer would stall the open, a device the read. Bytes
+    that are not UTF-8 are kept as U+FFFD, so the format check names them. The session-start script reads only a
+    regular file too."""
+    try:
+        # Binary on Windows, where text mode ends a read at a Ctrl-Z and the file would read as empty (review AC-03).
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError:
+        return ""
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks, size = [], 0
+        while size <= 65536:
+            chunk = os.read(fd, 65537 - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if size > 65536:
+        return None
+    return b"".join(chunks).decode("utf-8", "replace").strip()
+
+
 def credential() -> str:
     """The credential, checked before it goes near a header — postmq-wake.py's rule, for the same reason: http.client
     refuses a header value holding a line break and its error message is the whole value."""
@@ -330,11 +364,10 @@ def credential() -> str:
     value = os.environ.get("POSTMQ_CREDENTIAL", "").strip()
     if not value:
         source = os.environ.get("POSTMQ_CREDENTIAL_FILE") or os.path.expanduser("~/.config/postmq/credential")
-        try:
-            with open(source, "r", encoding="utf-8") as handle:
-                value = handle.read().strip()
-        except OSError:
-            value = ""
+        value = _credential_file_text(source)
+        if value is None:
+            raise Fatal(f"The credential file {source} is there but is not a regular file this user can read, "
+                        "or is larger than any credential. Nothing was sent.")
     if not value:
         raise Fatal(
             "No PostMQ credential. Set POSTMQ_CREDENTIAL (or put one in ~/.config/postmq/credential): a credential "
@@ -347,30 +380,173 @@ def credential() -> str:
     return value
 
 
-def api_url() -> str:
-    """https://, or plain http:// to this machine only, so the credential never crosses the network in clear."""
-    url = (os.environ.get("POSTMQ_API_URL") or DEFAULT_API_URL).strip().rstrip("/")
+# ── the deployment endpoint (GitHub #1546, WS7) ───────────────────────────────────────────────────────────────────────
+# One contract in every kit script, held by tools/tests/postmq-endpoints: an address comes from its environment
+# variable, then from the install stamp beside the kit's scripts, and otherwise the script refuses and sends nothing.
+# There is no default address. A default was how a machine missing one variable carried its credential, and whatever
+# it sent with it, to PostMQ's hosted service when the credential was issued by another deployment.
+
+ENDPOINT_VARIABLES = {"api": "POSTMQ_API_URL", "mcp": "POSTMQ_MCP_URL", "dashboard": "POSTMQ_DASHBOARD_URL"}
+ENDPOINT_FIELDS = {"api": "api_url", "mcp": "mcp_url", "dashboard": "dashboard_url"}
+ENDPOINT_STAMP_MAX_BYTES = 64 * 1024
+# Trimmed of ASCII whitespace only, as the shell reader trims ([[:space:]]): str.strip() would also take Unicode
+# spaces, and the readers would then disagree about a padded value (review R4-02).
+ENDPOINT_SPACE = " \t\r\n\f\v"
+_ENDPOINT_AUTHORITY = re.compile(r"^(?P<host>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*|\[[0-9A-Fa-f:.]+\])(?::(?P<port>[0-9]{1,5}))?$")
+_ENDPOINT_PATH = re.compile(r"^[A-Za-z0-9._~/-]*$")
+_ENDPOINT_IPV4 = re.compile(r"^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$")
+
+
+def endpoint_stamp_path() -> str:
+    """The stamp an address is read from: `postmq-kit.json` one directory above this script, where every install route
+    puts it (`.claude/`, `.codex/`, `.zcode/`, `.agents/`, `.github/postmq/`, or a plugin's root, written by the
+    marketplace that built the plugin). Never the working directory's, so a repository cannot choose where a plugin
+    sends the credential."""
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "postmq-kit.json")
+
+
+def deployment_url(kind: str, _snapshot=None) -> str:
+    """The checked `kind` address ("api", "mcp" or "dashboard"). Raises Fatal, having sent nothing, when there is
+    none or the credential may not go to it. The API and dashboard come back without a trailing slash; the MCP
+    endpoint exactly as written, because its path is part of it."""
+    variable = ENDPOINT_VARIABLES[kind]
+    value = (os.environ.get(variable) or "").strip(ENDPOINT_SPACE)
+    source = variable
+    if not value:
+        path = endpoint_stamp_path()
+        field = ENDPOINT_FIELDS[kind]
+        value, problem = _stamp_endpoint(path, field, _snapshot)
+        if value is None:
+            raise Fatal(
+                f"No PostMQ deployment address: {variable} is not set and {problem}. Set {variable}, or install the "
+                "PostMQ kit again from your PostMQ server, which records its addresses in postmq-kit.json; a kit that "
+                "came from a plugin is reinstalled from its marketplace instead, never installed beside it. Nothing "
+                "was sent.")  # beside a plugin, every hook would run twice (review KG1-03)
+        source = f"the {field} in {path}"
+    checked = _checked_endpoint(value, source)
+    return checked if kind == "mcp" else checked.rstrip("/")
+
+
+def deployment_urls(*kinds: str) -> dict:
+    """Several checked addresses from ONE reading of the stamp (review N-03): read field by field, a stamp replaced
+    between two reads would pair one deployment's API with another's MCP endpoint, and a credential meant for one
+    would go to the other. Raises as deployment_url does, having sent nothing."""
+    snapshot = {}
+    return {kind: deployment_url(kind, snapshot) for kind in kinds}
+
+
+def _read_stamp(path: str):
+    """(the stamp's bytes, read bounded, None), or (None, why they cannot be read)."""
     try:
-        parts = urllib.parse.urlsplit(url)
-        host = (parts.hostname or "").lower()
-    except ValueError:
-        parts, host = None, ""
-    if parts is not None and parts.scheme == "https" and host:
-        return url
-    if parts is not None and parts.scheme == "http" and _is_this_machine(host):
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None, f"{path} is not a regular file"
+        with open(path, "rb") as handle:
+            return handle.read(ENDPOINT_STAMP_MAX_BYTES + 1), None
+    except FileNotFoundError:
+        return None, f"there is no {path}"
+    except OSError:
+        return None, f"{path} could not be read"
+
+
+def _refuse_json_constant(name):
+    """NaN, Infinity and -Infinity are not JSON. Python's json accepts them; JSON.parse and .NET refuse them, so a stamp
+    holding one is refused here too rather than read by some readers only (review H-05)."""
+    raise ValueError(f"{name} is not JSON")
+
+
+def _stamp_endpoint(path: str, field: str, snapshot=None):
+    """(the recorded address, None), or (None, why there is none). The stamp must be a regular file (not a link) no
+    bigger than any stamp, and the address must be written the way EVERY kit reader reads it, the session-start hook's
+    flat-text reader included: the field once, literally, at the top level, with a plain value, in a stamp that uses no
+    \\u escape. Anything else is refused rather than read two ways (reviews R2-02 and Gemini R2-01). A `snapshot` dict
+    keeps the first reading of the stamp and serves every later field from it (review N-03)."""
+    if snapshot is not None and path in snapshot:
+        raw, problem = snapshot[path]
+    else:
+        raw, problem = _read_stamp(path)
+        if snapshot is not None:
+            snapshot[path] = (raw, problem)
+    if raw is None:
+        return None, problem
+    if len(raw) > ENDPOINT_STAMP_MAX_BYTES:
+        return None, f"{path} is larger than any stamp"
+    try:
+        text = raw.decode("utf-8")
+        stamp = json.loads(text, parse_constant=_refuse_json_constant)
+    except (ValueError, RecursionError):
+        return None, f"{path} is not a JSON stamp"
+    if "\\u" in text:
+        return None, f"{path} uses a \\u escape, which no stamp needs and not every kit reader can read"
+    if len(re.findall('"' + re.escape(field) + r'"\s*:', text)) > 1:
+        return None, f"{path} names {field} more than once"
+    value = stamp.get(field) if isinstance(stamp, dict) else None
+    if not isinstance(value, str) or not value.strip(ENDPOINT_SPACE):
+        return None, f"{path} records no {field}"
+    if re.search('"' + re.escape(field) + r'"\s*:\s*"' + re.escape(value) + '"', text) is None:
+        return None, f"{path} writes {field} with an escape, which not every kit reader reads the same way"
+    return value.strip(ENDPOINT_SPACE), None
+
+
+def _checked_endpoint(url: str, source: str) -> str:
+    """https://, or plain http:// to this machine only, so the credential never crosses the network in clear; and plain
+    ASCII with a host name or a valid bracketed IPv6 literal, a port from 1 to 65535, a path of plain characters with
+    no `.` or `..` segment, and no user name, query or fragment, so the address is exactly the one it reads as. The
+    same rule, case for case, as every other kit reader (tools/tests/postmq-endpoints). The address is not echoed: it
+    is the operator's to write. Backlog 01a176da-288d."""
+    scheme, separator, rest = url.partition("://")
+    authority, slash, path = rest.partition("/")
+    match = _ENDPOINT_AUTHORITY.fullmatch(authority)
+    host = match.group("host") if match else ""
+    port = match.group("port") if match else None
+    plain = (bool(separator) and url.isascii() and url.isprintable() and " " not in url
+             and scheme in ("https", "http") and match is not None
+             and (port is None or 1 <= int(port) <= 65535)
+             and _ENDPOINT_PATH.fullmatch(slash + path) is not None
+             and not any(segment in (".", "..") for segment in path.split("/"))
+             and (not host.startswith("[") or _ipv6_literal(host) is not None)
+             and _endpoint_numeric_host(host))
+    if plain and (scheme == "https" or _endpoint_loopback(host)):
         return url
     raise Fatal(
-        "POSTMQ_API_URL must be an https:// address (plain http:// is allowed only to localhost or a loopback "
-        "address), because the credential would otherwise cross the network unencrypted. Nothing was sent.")
+        f"{source} must be an https:// address (plain http:// is allowed only to localhost or a loopback address), "
+        "with no user name, query or fragment, because the credential would otherwise cross the network unencrypted "
+        "or go somewhere other than the address it reads as. Nothing was sent.")
 
 
-def _is_this_machine(host: str) -> bool:
-    if host == "localhost" or host.endswith(".localhost"):
-        return True
+def _ipv6_literal(host: str):
     try:
-        return ipaddress.ip_address(host).is_loopback
+        return ipaddress.IPv6Address(host[1:-1])
     except ValueError:
-        return False
+        return None
+
+
+def _endpoint_loopback(host: str) -> bool:
+    """localhost in any case, 127.x.y.z written as four decimal octets, or [::1]. Not a `.localhost` name: whether one
+    reaches this machine is up to the resolver, which may ask DNS, and a plain http:// request carries the credential
+    in clear (review H-02)."""
+    lowered = host.lower()
+    if lowered == "localhost":
+        return True
+    if lowered.startswith("["):
+        literal = _ipv6_literal(lowered)
+        return literal == ipaddress.IPv6Address("::1")  # exactly ::1, however written; not a mapped IPv4
+    return (_ENDPOINT_IPV4.fullmatch(lowered) is not None and lowered.split(".")[0] == "127"
+            and all(int(octet) <= 255 for octet in lowered.split(".")))
+
+
+def _endpoint_numeric_host(host: str) -> bool:
+    """A host whose last label is a number (decimal, or 0x hex) is an IPv4 address to every URL parser, so it must be a
+    canonical one: four decimal octets with no leading zero, each at most 255. Anything else would be read differently
+    by different parsers (Node rejects it; others read 127.010.0.1 as octal)."""
+    last = host.lower().rsplit(".", 1)[-1]
+    if host.startswith("[") or not re.fullmatch(r"[0-9]+|0x[0-9a-f]*", last):
+        return True
+    return _ENDPOINT_IPV4.fullmatch(host) is not None and all(int(octet) <= 255 for octet in host.split("."))
+
+
+def api_url() -> str:
+    """The REST base: POSTMQ_API_URL, else the install stamp's api_url, else a refusal that sends nothing."""
+    return deployment_url("api")
 
 
 def host_state_root() -> str:
@@ -3782,7 +3958,10 @@ def cmd_run(args) -> int:
             raise Fatal("--job must be a JSON object") from None
         if not isinstance(job, dict):
             raise Fatal("--job must be a JSON object")
-    return run(_provider_from(args), args.resource, argv, wait=args.wait, job=job, ttl=args.ttl,
+    # The deployment first (review CF-02): with no address the command refuses before a provider is loaded, so a
+    # provider's own start-up — connecting to its device, say — never runs for a command that cannot run.
+    api = Api()
+    return run(_provider_from(args), args.resource, argv, wait=args.wait, job=job, ttl=args.ttl, api=api,
                build_session=args.build_session, mode=args.claim_mode, quantity=args.quantity,
                yield_policy=args.yield_policy, expected_seconds=args.expected_seconds, resumes=args.resumes,
                purpose=args.purpose, drain=args.drain, drain_reason=args.drain_reason, on_yield=args.on_yield)
@@ -3828,8 +4007,9 @@ def cmd_serve(args) -> int:
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), handler)
     unknown_result = False
+    api = Api()  # before the provider is loaded, as in cmd_run (review CF-02)
     try:
-        serve(_provider_from(args), registration, interval=args.interval or SERVE_INTERVAL_SECONDS,
+        serve(_provider_from(args), registration, interval=args.interval or SERVE_INTERVAL_SECONDS, api=api,
               stop=stop_requested, on_registered=registered, interrupt=stop_requested)
     except InterruptedError:
         if stopping is None:
