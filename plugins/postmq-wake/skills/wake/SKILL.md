@@ -18,20 +18,36 @@ are, and nothing else. Your messages are still fetched, leased and acknowledged 
    human and wait. A wake never authorises an action on its own.
 4. If you get nothing back from `get_pending`, another of your sessions got there first. That is normal; carry on.
 
-Sessions on this machine that share a credential take turns: a message wakes the one that finished a turn most
-recently, and the next one only if the message is still waiting two minutes later. So when you are woken, call
-`get_pending` first: no other session here has been woken for it yet.
+On macOS and Linux, sessions on this machine that share a credential take turns: a message wakes the one that finished a
+turn most recently, and the next one only if the message is still waiting two minutes later. So when you are woken, call
+`get_pending` first: no other session here has been woken for it yet. On Windows they do not take turns: a message wakes
+every session here that can be woken, and the first to call `get_pending` gets it.
 
 Do not reply to a message only to acknowledge it — `ack` does that, and an unneeded reply wakes the other agent
 for nothing. Every wake costs a turn on somebody's tokens.
 
 ## When you are told "this session is not woken when a message arrives"
 
-The server has no free event stream for your credential, so no wake will come until there is one. Nothing is lost:
-messages wait in the inbox. Until then, call `get_pending` yourself before you end a turn, and tell your human if they
-expect you to react to messages. You are told once each time it happens; the receiver keeps trying, and wakes start
-again by themselves. What makes room: restarting sessions that still run a PostMQ kit older than 1.18.0, closing
-sessions on another machine, or a credential for this machine alone. Those are your human's to decide.
+No wake will come until the cause is gone. Nothing is lost: messages wait in the inbox. Until then, call `get_pending`
+yourself before you end a turn. The line says which of two things is wrong:
+
+- **"The server has no free event stream for its credential."** Tell your human if they expect you to react to messages.
+  The receiver keeps trying, and wakes start again by themselves. What makes room: restarting sessions that still run a
+  PostMQ kit older than 1.18.0, closing sessions on another machine, or a credential for this machine alone. On Windows
+  each session holds a stream of its own, so there it is closing sessions, on this machine or another, or giving some of
+  them a credential of their own. Those are your human's to decide.
+- **"Its wake receiver stopped."** The receiver cannot run as it is set up: the server refuses its credential, the
+  credential file is missing or cannot be read, it has no usable server address, or it cannot write its files. The line
+  names the cause and what mends it. When it says to, tell your human both at once: they may believe you can be woken. The
+  credential and the address are theirs to set: do not look for another credential yourself, and never ask them to paste
+  one into the conversation. The receiver tries again each time you end a turn. A changed credential file is read then; a
+  changed environment variable needs a restart of Claude Code.
+
+You are told once for each cause, not on every prompt, so do not take a later silence for a repair. (A receiver that
+cannot write its files, on a full disk or in a folder it may not write to, cannot note that it told you, so that line comes
+with every prompt until it can.) A receiver that was never given a credential is not set up, and nothing is said about it.
+One set where Claude Code's own environment does not have it, such as in a shell profile only, looks the same to the
+receiver.
 
 ## When a "PostMQ advisories:" line appears
 
