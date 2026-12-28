@@ -2,9 +2,9 @@
   "schema_version": 1,
   "generator": "postmq/claude-plugin",
   "plugin_versions": {
-    "postmq-session": "1.18.3",
-    "postmq-wake": "1.18.3",
-    "postmq-claim": "1.18.3"
+    "postmq-session": "1.18.4",
+    "postmq-wake": "1.18.4",
+    "postmq-claim": "1.18.4"
   },
   "files": {
     ".claude-plugin/README.md": {
@@ -16,11 +16,11 @@
       "executable": false
     },
     "plugins/postmq-claim/.claude-plugin/plugin.json": {
-      "sha256": "0052bfe8388f3970b61a582050085f82028911470504c8053e511dc6836eacb2",
+      "sha256": "a0742a9cdd350f2bd9087183047b77648554d1f2c041e4a1593693dab0970d42",
       "executable": false
     },
     "plugins/postmq-claim/postmq-kit.json": {
-      "sha256": "88b9d2b3921edc0d720d0c83029e2431628c7d4be2f27097168d5a53a0821445",
+      "sha256": "8cccd2a0e333e073117d575a94c7b250db9d09e6b54801efbd4966013ef384de",
       "executable": false
     },
     "plugins/postmq-claim/skills/claim/SKILL.md": {
@@ -36,7 +36,7 @@
       "executable": false
     },
     "plugins/postmq-session/.claude-plugin/plugin.json": {
-      "sha256": "052b79b4296e3877847eb42ec759af8c79e765e1c3ff9a32620ff7ad315fb97b",
+      "sha256": "412172af423b3452891bd9d5ea162321e2d3fa0cf9a4ba6e930bd9cb7b31fa18",
       "executable": false
     },
     "plugins/postmq-session/hooks/hooks.json": {
@@ -52,7 +52,7 @@
       "executable": false
     },
     "plugins/postmq-session/postmq-kit.json": {
-      "sha256": "06b570510943caa17811ae6b4486a3843505e49fa1fd539049c390af884a63b4",
+      "sha256": "313be099aa6e4de9e05c4da49036bb1f2e7561f7a89e42eacefe10fe9443e1ba",
       "executable": false
     },
     "plugins/postmq-session/skills/end-session/SKILL.md": {
@@ -64,7 +64,7 @@
       "executable": false
     },
     "plugins/postmq-wake/.claude-plugin/plugin.json": {
-      "sha256": "0ecd2e935b522c7946f8834b88f5d23908626142790b35c8b96035d94437301b",
+      "sha256": "9b3406cc370913cb61cc01201cd1ca8642fd712b65b9ebce86739489fc6f3f7a",
       "executable": false
     },
     "plugins/postmq-wake/hooks/hooks.json": {
@@ -72,11 +72,11 @@
       "executable": false
     },
     "plugins/postmq-wake/hooks/postmq-wake.py": {
-      "sha256": "38d7fd494de4d454ccbcabf69544b8af74a7e7b03a29d504e800475a94ce59fe",
+      "sha256": "73904f4edd775de4410dfa580908f37618ea55df5ac3aa89f056b724e9ce8ba9",
       "executable": true
     },
     "plugins/postmq-wake/postmq-kit.json": {
-      "sha256": "db52b2d81eccd7e824993e95657e38f2f5ea5e22e0c7dd8458ad94e3f6b9c3ce",
+      "sha256": "33f604ad8be94ea7b85b893a7146fd5dc9dc72b41a0cd72e20fc0e98f3a804b4",
       "executable": false
     },
     "plugins/postmq-wake/skills/wake/SKILL.md": {

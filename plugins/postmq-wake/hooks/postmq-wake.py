@@ -147,7 +147,7 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = None
 
-VERSION = "1.9.2"
+VERSION = "1.9.3"
 EVENTS_PATH = "/v1/messages/events"
 # The server sends a keep-alive every 20 s; a read that hears nothing for this long means the connection is dead.
 READ_TIMEOUT_SECONDS = 75
