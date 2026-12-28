@@ -270,21 +270,28 @@ stamp_fits() {
 }
 
 # Whether the stamp at $1, as written, holds only printable ASCII, newlines and carriage returns that
-# end a line. Checked on the bounded raw bytes, before anything reads it into a variable: bash drops a
-# NUL from what it captures and flat_of drops every CR, so a byte every other reader refuses inside
-# any string of the stamp would otherwise vanish here (reviews R11-02, K-05). A tab is refused too:
+# end a line: each just before a line feed, or the stamp's last byte. Checked on the bounded raw bytes,
+# before anything reads it into a variable: bash drops a NUL from what it captures and flat_of drops
+# every CR, so a byte every other reader refuses inside any string of the stamp would otherwise vanish
+# here (reviews R11-02, K-05). A tab is refused too:
 # no writer puts one in a stamp, and inside a string it is not JSON. So is a line holding an odd
 # number of quotes once escaped pairs are dropped: a JSON string cannot span lines, and flat_of
 # would join a line feed inside one away (review R12-03). Not cached: it runs inside stamp_file_address's
 # command substitution, where nothing it set would outlive the call (review R25-01).
+#
+# A carriage return is found by tr, which reads '\r' itself, and is never written in this script's text or shown to
+# grep. Git for Windows' bash drops the CR of a $'\r' written inside $( ), and its grep, reading text, drops a CR before
+# a line feed: kit 1.18.0 counted line ends with `grep -ac $'\r$'`, which there counted every line, so every stamp was
+# refused, and one whose stray bytes numbered its lines was read. Here each carriage return becomes `c` and every
+# other byte but a line feed `x`, so a CR that does not end its line is a `c` with something after it on that line.
 stamp_bytes_ok() {
   local -x LC_ALL=C
-  local others endings split
-  others="$(head -c 65536 "$1" 2>/dev/null | tr -d '\n -~' | wc -c | tr -d ' ')"
-  endings="$(head -c 65536 "$1" 2>/dev/null | grep -ac $'\r$')"
+  local others stray split
+  others="$(head -c 65536 "$1" 2>/dev/null | tr -d '\r\n -~' | wc -c | tr -d ' ')"
+  stray="$(head -c 65536 "$1" 2>/dev/null | tr -c '\r\n' x | tr '\r' c | grep -c 'c.')"
   split="$(head -c 65536 "$1" 2>/dev/null | sed 's/\\.//g' | tr -cd '"\n' | grep -ac '^\(""\)*"$')"
   # 1: a byte the other readers refuse; 2: a string split across lines (each has its own refusal, R13-05).
-  [ "${others:-1}" -eq "${endings:-0}" ] 2>/dev/null || return 1
+  { [ "${others:-1}" -eq 0 ] && [ "${stray:-1}" -eq 0 ]; } 2>/dev/null || return 1
   [ "${split:-1}" -eq 0 ] 2>/dev/null || return 2
   return 0
 }

@@ -222,7 +222,7 @@ if WINDOWS:  # pragma: no cover - exercised natively on Windows (tools/tests/pos
     import winreg
     from ctypes import wintypes
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 PROVIDER = "generic"
 ADVISORY = {"ownership": "advisory", "descendant_supervision": "advisory", "memory_accounting": "advisory",
             "revocation": "advisory"}
@@ -371,7 +371,8 @@ def credential() -> str:
     if not value:
         raise Fatal(
             "No PostMQ credential. Set POSTMQ_CREDENTIAL (or put one in ~/.config/postmq/credential): a credential "
-            "issued to an AI account in the resource's adapter set, with the claim and manage_resources scopes.")
+            "issued to an AI account in the resource's adapter set, with the claim, manage_resources and "
+            "discover_resources scopes, and get_pending for the wake.")
     if not all("!" <= ch <= "~" for ch in value):
         raise Fatal(
             f"The credential in {source} holds a character a PostMQ credential never contains (a line break, a "
@@ -973,6 +974,22 @@ def _json_or_none(raw):
 
 # --------------------------------------------------------------------------------------------------- the wake
 
+def _duplicate(response):
+    """A socket of our own on the response's connection, or None when it has already ended."""
+    try:
+        borrowed = socket.socket(fileno=response.fileno())
+    except (AttributeError, OSError, ValueError):
+        return None
+    try:
+        # The two share one blocking mode, which a duplicate sets from its timeout, so it gets the response's.
+        borrowed.settimeout(STREAM_READ_TIMEOUT_SECONDS)
+        return borrowed.dup()
+    except OSError:
+        return None
+    finally:
+        borrowed.detach()  # the response owns it, and closes it
+
+
 class WakePump:
     """Reads GET /v1/messages/events on its own thread and puts one "wake" per inbox event on a queue, so the waiter
     can block WITH a timeout. It never reads a payload and never leases: a wake only ever means "re-read the claim"."""
@@ -982,13 +999,26 @@ class WakePump:
         self.events = queue.Queue()
         self.done = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
+        # The open connection, for stop() to end: a duplicate that nothing else closes, so that stop() can never act on a
+        # descriptor another connection has been given since.
+        self._connection = None
+        self._closing = threading.Lock()
 
     def start(self):
         self.thread.start()
         return self
 
     def stop(self):
+        """Ends the stream now. The thread looks at `done` only between two lines, so the stream stayed open until the
+        server's next keep-alive: up to 20 seconds in which a run held two of the few a credential may have."""
         self.done.set()
+        with self._closing:
+            if self._connection is not None:
+                try:
+                    # Shut down and not closed: closing waits for the read in progress, and a shutdown ends it.
+                    self._connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # the server ended it first
 
     def _run(self):
         failures = 0
@@ -1038,24 +1068,34 @@ class WakePump:
             raise Fatal("the wake request could not be built") from None
         event, event_id = None, None
         with response:
-            while not self.done.is_set():
-                raw = response.readline()
-                if not raw:
-                    return
-                line = raw.decode("utf-8", "replace").rstrip("\r\n")
-                if line == "":
-                    if event is not None:
-                        yield event, event_id
-                    event, event_id = None, None
-                    continue
-                if line.startswith(":"):
-                    continue
-                field, _, value = line.partition(":")
-                value = value[1:] if value.startswith(" ") else value
-                if field == "event":
-                    event = value
-                elif field == "id":
-                    event_id = value
+            connection = _duplicate(response)
+            with self._closing:
+                self._connection = connection
+            try:
+                while not self.done.is_set():
+                    raw = response.readline()
+                    if not raw:
+                        return
+                    line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                    if line == "":
+                        if event is not None:
+                            yield event, event_id
+                        event, event_id = None, None
+                        continue
+                    if line.startswith(":"):
+                        continue
+                    field, _, value = line.partition(":")
+                    value = value[1:] if value.startswith(" ") else value
+                    if field == "event":
+                        event = value
+                    elif field == "id":
+                        event_id = value
+            finally:
+                with self._closing:
+                    if self._connection is connection:
+                        self._connection = None
+                    if connection is not None:
+                        connection.close()
 
 
 # --------------------------------------------------------------------------------------------------- the gate + journal
