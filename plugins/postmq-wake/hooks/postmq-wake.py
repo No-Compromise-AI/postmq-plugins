@@ -147,7 +147,7 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = None
 
-VERSION = "1.9.3"
+VERSION = "1.9.5"
 EVENTS_PATH = "/v1/messages/events"
 # The server sends a keep-alive every 20 s; a read that hears nothing for this long means the connection is dead.
 READ_TIMEOUT_SECONDS = 75
@@ -1295,7 +1295,8 @@ class WakeTurn:
     woken when the message is still waiting POSTMQ_WAKE_HANDOVER_SECONDS later.
 
     Each waiter has a file in `waiting/`, locked for as long as it lives, and `woken.json` holds the last wake. Both are
-    read and written only inside _guard, so two sessions never decide at once.
+    read and written only inside _guard, so two sessions never decide at once. The clock is read there too: a session can
+    be held up before it gets the lock, and a wake from that time would be later than its `now`, and not count.
     """
 
     def __init__(self, session, told_cursor=None, correlation=None, client=None, secret=None, armed_at=None):
@@ -1399,41 +1400,37 @@ class WakeTurn:
             self._write_place()
             return True
 
-    def mine_for_advisory(self, now) -> bool:
+    def mine_for_advisory(self, count=lambda: None) -> bool:
         """The same for a critical advisory: one session is woken for it, and within the floor no other is. Asked once: a
-        session that is not woken for it carries it with its next wake."""
-        if not self.first_for_advisory(now):
-            return False
-        self.took_advisory(now)
+        session that is not woken for it carries it with its next wake. True takes the turn.
+
+        `count` writes the wake down for the session itself. It runs under the same lock, so nobody can take the turn between
+        the question and the answer, and before the turn is taken: a session with no room for the count is not woken, and must
+        not keep the others from it. The OSError it then raises is raised here."""
+        counted = None
+        try:
+            if self._shared is not None:
+                with self._guard() as alone:
+                    if not alone:
+                        return False
+                    woken = _read_object(self._woken_path)
+                    last, now = _part(woken, "advisory"), time.time()
+                    at = _number(last.get("at"))
+                    if at <= now < at + advisory_floor_seconds() and not self._was(last):
+                        return False
+                    if self._sessions_first(lambda other: other.get("audience") == self._place["audience"]):
+                        return False
+                    counted = False
+                    count()
+                    counted = True
+                    _write_private(self._woken_path, dict(woken, advisory={"at": now, "session": self.session}))
+        except OSError:
+            if counted is False:
+                raise
+            # Nothing left to take turns in, or a full disk. A session woken twice costs an empty poll.
+        if counted is None:
+            count()
         return True
-
-    def first_for_advisory(self, now) -> bool:
-        """Whether the turn is this session's. It is not taken yet (took_advisory): a session that then cannot be woken must
-        not keep the others from it."""
-        try:
-            if self._shared is None:
-                return True
-            with self._guard() as alone:
-                if not alone:
-                    return False
-                last = _part(_read_object(self._woken_path), "advisory")
-                at = _number(last.get("at"))
-                if at <= now < at + advisory_floor_seconds() and not self._was(last):
-                    return False
-                return not self._sessions_first(lambda other: other.get("audience") == self._place["audience"])
-        except OSError:
-            return True
-
-    def took_advisory(self, now) -> None:
-        """Tells the others that this session is woken for it."""
-        if self._shared is None:
-            return
-        try:
-            with self._guard():
-                _write_private(self._woken_path, dict(_read_object(self._woken_path),
-                                                      advisory={"at": now, "session": self.session}))
-        except OSError:
-            pass  # a full disk. A session woken twice costs an empty poll
 
     def _was(self, last) -> bool:
         """Whether the last wake went to this session, which never waits for itself. `wait` is not told its session, so
@@ -2289,7 +2286,7 @@ def cmd_listen(args) -> int:
             line, tell_human = None, False
             with guard:
                 action, fields = advisory_step(told, body, time.time())
-                if action == "wake" and turn is not None and not turn.mine_for_advisory(time.time()):
+                if action == "wake" and turn is not None and not turn.mine_for_advisory():
                     told["advisory_pending"] = fields
                     action = "pending"
                 if action != "wake":
@@ -2482,26 +2479,27 @@ def cmd_rewake(args) -> int:
                         return 0
                     state = load_state(session_id)
                     action, fields = advisory_step(state, body, time.time())
-                    if action == "wake" and not turn.first_for_advisory(time.time()):
-                        # Another session is woken for it. This one says it with its next wake.
-                        state["advisory_pending"] = fields
-                        action = "pending"
                     spent = action == "wake" and int(state.get("autonomous_wakes", 0)) >= budget
-                    if spent:
-                        # The human gets the notification; the pointer stays untold, so it rides the session's next
-                        # wake. The floor starts anyway, so the stream's next announcement does not notify again.
-                        state["advisory_pending"] = fields
-                        state["advisory_woke_at"] = time.time()
-                    elif action == "wake":
-                        state["autonomous_wakes"] = int(state.get("autonomous_wakes", 0)) + 1
-                        advisory_told(state, fields, time.time())
-                        state["wake_turn_expected_until"] = time.time() + WAKE_TURN_WINDOW_SECONDS
+
+                    def count():
+                        now, counted = time.time(), dict(state)
+                        if spent:
+                            # The human gets the notification; the pointer stays untold, so it rides the session's next
+                            # wake. The floor starts anyway, so the stream's next announcement does not notify again.
+                            counted.update(advisory_pending=fields, advisory_woke_at=now)
+                        else:
+                            advisory_told(counted, fields, now)
+                            counted["autonomous_wakes"] = int(state.get("autonomous_wakes", 0)) + 1
+                            counted["wake_turn_expected_until"] = now + WAKE_TURN_WINDOW_SECONDS
+                        save_state(session_id, counted)
+
                     try:
-                        # The wake is counted before the turn is taken. The other way round, a session with no room for
-                        # the count was not woken, and its turn kept every other from being woken for the advisory.
-                        save_state(session_id, state)
-                        if action == "wake":
-                            turn.took_advisory(time.time())
+                        if action == "wake" and not turn.mine_for_advisory(count):
+                            # Another session is woken for it. This one says it with its next wake.
+                            state["advisory_pending"] = fields
+                            action = "pending"
+                        if action != "wake":
+                            save_state(session_id, state)
                     except OSError as error:
                         # Not told, so the stream's next announcement brings it again. Mail still has to be heard of.
                         log(f"an advisory notice could not be recorded ({type(error).__name__})")
